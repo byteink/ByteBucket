@@ -87,7 +87,15 @@ const (
 // routes registered after the call; wrapping at the net/http layer sidesteps
 // that ordering hazard and keeps router constructors surface-agnostic.
 func withBodyLimit(h http.Handler, limit int64) http.Handler {
-	return middleware.BodyLimit(h, limit)
+	general := middleware.BodyLimit(h, limit)
+	completion := middleware.BodyLimit(h, min(limit, handlers.MaxCompletionBytes))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Query().Has("uploadId") {
+			completion.ServeHTTP(w, r)
+			return
+		}
+		general.ServeHTTP(w, r)
+	})
 }
 
 // newServer applies the standard per-server bounds. Centralised so the two
@@ -107,7 +115,7 @@ func newServer(addr string, h http.Handler) *http.Server {
 
 // ensureDirectoriesExist checks and creates required directories at startup.
 func ensureDirectoriesExist() error {
-	requiredDirs := []string{"/data", "/data/objects"}
+	requiredDirs := []string{"/data", storage.ObjectsRoot, storage.UploadsRoot}
 	for _, dir := range requiredDirs {
 		if _, err := os.Stat(dir); os.IsNotExist(err) {
 			slog.Info("Creating missing directory", "dir", dir)
@@ -266,6 +274,9 @@ func run(ctx context.Context) error {
 		return err
 	}
 	slog.Info("object write durability", "fsync", syncEff)
+	if err := startStorage(ctx); err != nil {
+		return err
+	}
 
 	// Request-outcome time series: a background sampler snapshots the cumulative
 	// S3 request counters once a minute into BoltDB, pruning past the retention

@@ -89,7 +89,11 @@ All configuration is via environment variables.
 | `LOG_LEVEL` | no | `info` | `debug`, `info`, `warn`, `error`. |
 | `LOG_FORMAT` | no | `json` | `json` for production / log aggregators, `text` for local dev readability. |
 | `PUBLIC_BASE_URL` | no | `http://localhost:9000` | Public origin of the S3 storage surface. Anchors the admin UI's shareable links and server-minted presigned URLs. Defaults to the localhost storage port so presign and public links work out of the box; set it (e.g. `https://bb.example.com`) when ports are remapped or a proxy terminates TLS. |
-| `SYNC_WRITES` | no | `true` | Durable object writes: each upload/copy is `fsync`'d (data file + parent directory) before the response returns, so an acknowledged write survives power loss. Set `false` to trade durability for throughput. Toggleable at runtime in the admin Settings UI (a saved override persists and wins over this baseline). |
+| `SYNC_WRITES` | no | `true` | Sync object data, metadata, and multipart writes for crash recovery. Set `false` for weaker durability and higher throughput. A saved Settings override takes precedence. |
+| `MAX_CONCURRENT_UPLOADS` | no | `32` | Maximum concurrent uploads, up to 4096. |
+| `MIN_FREE_BYTES` | no | `67108864` | Minimum free bytes reserved on the storage volume. |
+| `MIN_FREE_INODES` | no | `128` | Minimum free inodes reserved on the storage volume. |
+| `MULTIPART_TTL_HOURS` | no | `168` | Idle multipart session lifetime in hours. Cleanup runs hourly. |
 | `RATE_LIMIT_ENABLED` | no | `false` | Master switch for per-client request rate limiting. Off by default; when disabled the middleware short-circuits after one atomic read, so the per-request cost is negligible. Seeds the baseline that a runtime override (see below) can replace. |
 | `RATE_LIMIT_RPS` | no | `0` | Sustained requests per second allowed per client IP (token refill rate). Only meaningful when limiting is enabled. |
 | `RATE_LIMIT_BURST` | no | `0` | Token-bucket depth: the largest instantaneous spike one client may make before the sustained `RPS` rate gates it. |
@@ -132,12 +136,13 @@ One volume at `/data`. Layout:
 
 ```
 /data
-  users.db              # BoltDB — users, ACLs, encrypted secrets
+  data/users.db         # BoltDB — users, ACLs, encrypted secrets
+  data/logs.db          # BoltDB — event logs
   objects/<bucket>/...  # object bytes + .meta / .tags.json / .acl.json / .cors.json sidecars
   uploads/<bucket>/...  # in-flight multipart uploads
 ```
 
-Back up `/data` as a unit. Objects and metadata are on a filesystem; any snapshot / rsync / restic flow works.
+Stop ByteBucket and back up the whole `/data` volume as a unit. Store `ENCRYPTION_KEY` separately and securely.
 
 ---
 
@@ -436,7 +441,8 @@ Everything lives under `/data`:
 
 ```
 /data/
-  users.db                              # BoltDB
+  data/users.db                         # BoltDB — users and configuration
+  data/logs.db                          # BoltDB — event logs
   objects/
     <bucket>/
       <object>                          # raw bytes
@@ -451,7 +457,9 @@ Everything lives under `/data`:
         <partNumber>                    # raw part bytes
 ```
 
-- **Backups.** Snapshot the whole `/data` volume. Object bytes + their sidecar must travel together. BoltDB's single file is consistent on snapshot thanks to its write-ahead design.
+- **Storage requirements.** Use one writer and a single POSIX volume that supports hard links, atomic rename, and directory fsync. The private `/data/objects/.transactions` journal is replayed on startup.
+- **Backups.** Stop ByteBucket before copying the whole `/data` volume. Store `ENCRYPTION_KEY` separately and securely. Restore the complete volume with its original key, then verify existing credentials before exposing either endpoint. See `scripts/restore_drill.py` for a restore drill.
+- **Monitoring.** `/health?ready=1` is available on both ports. `/health` retains its existing behavior. Prometheus alert rules for availability, disk space, and inodes are in `docker/alerts.yml` and use the admin port `/metrics` endpoint.
 - **Corruption recovery.** If a `.meta` sidecar is missing, the ETag is recomputed lazily on next read. Stored objects are never mutated after PUT, so bitrot detection is a matter of periodically verifying MD5 against the stored ETag.
 - **Deletion** removes the object and its sidecar, then collapses empty parent directories.
 - Hashed SigV4 request bodies are verified with bounded memory using temporary disk space under `/data/uploads` and discarded automatically; signed uploads need temporary disk space in addition to the final object.
@@ -463,7 +471,7 @@ Everything lives under `/data`:
 - **Max header size**: 1 MiB.
 - **Max request body**: 5 GiB on port 9000 (S3 single-PUT ceiling), 100 MiB on port 9001 (admin surface).
 - **Per-connection timeouts**: 10 s on headers, 5 min on read/write, 120 s idle. Very large single-PUT or GET on slow links may hit the 5-min bound; prefer multipart upload for anything above a few hundred MiB.
-- **Multipart**: 1 to 10000 parts per upload, no minimum part size enforced (real S3 requires 5 MiB for all but the last part — ByteBucket is lenient).
+- **Multipart**: Up to 1024 sessions per bucket and 10000 parts per upload. Completion documents over 2 MiB receive `413`. No minimum part size is enforced (real S3 requires 5 MiB for all but the last part).
 - **Object tags**: up to 10 per object; key 1-128 and value 0-256 UTF-8 chars; no duplicate keys; tagging document capped at 16 KiB.
 - **Rate limiting**: off by default (see [Configuration](#configuration)). When enabled, requests are throttled per client IP and over-limit calls get `503 SlowDown` with `Retry-After`.
 - **Failed-auth IP ban**: off by default (see [Failed-auth IP ban](#failed-auth-ip-ban)). When enabled, a public client IP with too many `401`/`403` responses on port 9000 gets `403 AccessDenied` until the ban expires.
@@ -480,7 +488,7 @@ Everything lives under `/data`:
 - **Admin UI says "Invalid admin credentials"** — the super-user bootstrap only runs when the user DB is empty, so env credentials are ignored after first boot. Check that `ENCRYPTION_KEY` matches what was used on first boot.
 - **Admin UI says "Too many failed admin login attempts"** — the client IP hit 10 wrong secrets in 15 minutes. Wait for the `Retry-After` period. If every user shares the lockout, the server sees your proxy's IP: configure the trusted-proxy headers.
 - **Admin UI keeps returning to the login page** — the session expired (30 minutes idle, 8 hours total) or the server restarted. Over plain http on a non-localhost address, also check that nothing sets `X-Forwarded-Proto: https`, which marks the cookie `Secure` so the browser drops it.
-- **Lost admin credentials or `ENCRYPTION_KEY`** — delete `/data/users.db` and restart with fresh env vars. Objects survive; users and ACLs are gone.
+- **Lost admin credentials or `ENCRYPTION_KEY`** — delete `/data/data/users.db` and restart with fresh env vars. Objects survive; users and ACLs are gone.
 - **Empty `<Owner>` or `dummy-*` in responses** — you're on an older build. Upgrade to `ghcr.io/byteink/bytebucket:latest`.
 - **Connection hangs on large uploads** — use multipart. Per-connection write timeout is 5 minutes.
 - **Metrics endpoint returns 404** — you hit port 9000. `/metrics` is on 9001.

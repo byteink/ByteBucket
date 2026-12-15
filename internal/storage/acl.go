@@ -93,11 +93,7 @@ func PutBucketACL(bucket string, acl *BucketACL) error {
 	if err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0644); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
+	return WriteSidecar(path, data)
 }
 
 // EffectiveBucketACL returns the bucket's canned ACL, defaulting to
@@ -207,9 +203,5 @@ func SetObjectACL(objectPath, canned string) error {
 	if err != nil {
 		return err
 	}
-	tmp := metaPath + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0644); err != nil {
-		return err
-	}
-	return os.Rename(tmp, metaPath)
+	return WriteSidecar(metaPath, raw)
 }

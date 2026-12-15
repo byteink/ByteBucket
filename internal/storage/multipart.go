@@ -5,12 +5,15 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash/maphash"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/goccy/go-json"
@@ -25,6 +28,7 @@ var (
 	ErrInvalidPart      = errors.New("invalid part")
 	ErrInvalidPartOrder = errors.New("invalid part order")
 	ErrInvalidPartRange = errors.New("part number out of range")
+	ErrTooManyUploads   = errors.New("too many pending uploads")
 	ErrTooManyParts     = errors.New("too many parts")
 )
 
@@ -78,11 +82,45 @@ func manifestPath(dir string) string {
 	return filepath.Join(dir, "manifest.json")
 }
 
-// partPath returns the part file path. Zero-padding keeps lexical sort order
-// identical to numeric sort order, which matters for the Complete streaming
-// step (we iterate ReadDir and must concatenate in partNumber order).
 func partPath(dir string, partNumber int) string {
 	return filepath.Join(dir, fmt.Sprintf("%05d", partNumber))
+}
+
+// Parallel part writers can stream into private files under a shared lock.
+// Listing, completion, expiry and abort need a stable set of published parts.
+var uploadSeed = maphash.MakeSeed()
+var uploadLocks [256]sync.RWMutex
+
+func uploadLock(id string) *sync.RWMutex {
+	return &uploadLocks[maphash.String(uploadSeed, id)%uint64(len(uploadLocks))]
+}
+
+const maxUploadsPerBucket = 1024
+
+var createUploadMu sync.Mutex
+
+func reserveUpload(dir string) error {
+	createUploadMu.Lock()
+	defer createUploadMu.Unlock()
+	parent := filepath.Dir(dir)
+	if err := os.MkdirAll(parent, 0755); err != nil {
+		return err
+	}
+	f, err := os.Open(parent)
+	if err != nil {
+		return err
+	}
+	entries, readErr := f.Readdirnames(maxUploadsPerBucket)
+	if errors.Is(readErr, io.EOF) {
+		readErr = nil
+	}
+	if err := errors.Join(readErr, f.Close()); err != nil {
+		return err
+	}
+	if len(entries) >= maxUploadsPerBucket {
+		return ErrTooManyUploads
+	}
+	return os.Mkdir(dir, 0755)
 }
 
 // CreateMultipartUpload allocates a new upload ID and persists the manifest.
@@ -103,15 +141,14 @@ func CreateMultipartUpload(bucket, key string, metadata map[string]string) (*Mul
 	if err != nil {
 		return nil, err
 	}
-	if err := os.MkdirAll(dir, 0755); err != nil {
+	lock := uploadLock(up.UploadID)
+	lock.Lock()
+	defer lock.Unlock()
+	if err := reserveUpload(dir); err != nil {
 		return nil, err
 	}
 	if err := writeManifest(dir, up); err != nil {
-		// Best-effort cleanup: a stuck empty dir would be visible as a ghost
-		// upload in ListMultipartUploads forever, which is worse than losing
-		// the create entirely.
-		_ = os.RemoveAll(dir)
-		return nil, err
+		return nil, errors.Join(err, os.RemoveAll(dir))
 	}
 	return up, nil
 }
@@ -123,10 +160,27 @@ func writeManifest(dir string, up *MultipartUpload) error {
 	}
 	path := manifestPath(dir)
 	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0644); err != nil {
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0644)
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	durable := SyncWritesEnabled()
+	if err := writeStagedFile(f, data, durable); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return err
+	}
+	if !durable {
+		return nil
+	}
+	// Both the bucket and upload directories can be new.
+	for _, parent := range []string{dir, filepath.Dir(dir), UploadsRoot} {
+		if err := SyncDir(parent); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // GetMultipartUpload reads the manifest for a pending upload. Returns
@@ -160,7 +214,7 @@ func openUpload(bucket, key, uploadID string) (*MultipartUpload, string, error) 
 	// Defensive: manifest belongs to the caller's key. Mismatches should never
 	// happen in prod (uploadID is unique) but catching it here prevents a
 	// caller with one upload ID from completing against a different key.
-	if up.Key != key || up.Bucket != bucket {
+	if up.Key != key || up.Bucket != bucket || up.UploadID != uploadID {
 		return nil, "", ErrNoSuchUpload
 	}
 	return &up, dir, nil
@@ -174,31 +228,23 @@ func UploadPart(bucket, key, uploadID string, partNumber int, body io.Reader) (*
 	if partNumber < MinPartNumber || partNumber > MaxPartNumber {
 		return nil, ErrInvalidPartRange
 	}
+	lock := uploadLock(uploadID)
+	lock.RLock()
+	defer lock.RUnlock()
 	// Validate the upload exists before spending disk writes on a dead ID.
 	_, dir, err := openUpload(bucket, key, uploadID)
 	if err != nil {
 		return nil, err
 	}
-	dst := partPath(dir, partNumber)
-	tmp := dst + ".tmp"
-	f, err := os.Create(tmp)
+	f, err := os.CreateTemp(dir, "part-*.tmp")
 	if err != nil {
 		return nil, err
 	}
+	defer removeStagedPart(f.Name())
 	h := md5.New()
-	mw := io.MultiWriter(f, h)
-	written, copyErr := io.Copy(mw, body)
-	// Close before rename so buffers flush; surface a close error instead of
-	// swallowing it behind a deferred close.
-	if cerr := f.Close(); cerr != nil && copyErr == nil {
-		copyErr = cerr
-	}
-	if copyErr != nil {
-		_ = os.Remove(tmp)
-		return nil, copyErr
-	}
-	if err := os.Rename(tmp, dst); err != nil {
-		_ = os.Remove(tmp)
+	durable := SyncWritesEnabled()
+	written, copyErr := io.Copy(io.MultiWriter(BudgetWriter(f), h), body)
+	if err := publishPart(f, partPath(dir, partNumber), durable, copyErr); err != nil {
 		return nil, err
 	}
 	etag := "\"" + hex.EncodeToString(h.Sum(nil)) + "\""
@@ -210,10 +256,28 @@ func UploadPart(bucket, key, uploadID string, partNumber int, body io.Reader) (*
 	}, nil
 }
 
-// ListParts returns the uploaded parts in ascending partNumber order. Used by
-// the SDK during Complete to sanity-check what it uploaded and by the ListParts
-// API directly.
+func publishPart(f *os.File, dst string, durable bool, copyErr error) error {
+	if copyErr == nil && durable {
+		copyErr = f.Sync()
+	}
+	if err := errors.Join(copyErr, f.Close()); err != nil {
+		return err
+	}
+	if err := os.Rename(f.Name(), dst); err != nil {
+		return err
+	}
+	if durable {
+		return SyncDir(filepath.Dir(dst))
+	}
+	return nil
+}
+
+// ListParts snapshots published parts in ascending part-number order.
 func ListParts(bucket, key, uploadID string) ([]UploadedPart, error) {
+	lock := uploadLock(uploadID)
+	lock.Lock()
+	defer lock.Unlock()
+
 	_, dir, err := openUpload(bucket, key, uploadID)
 	if err != nil {
 		return nil, err
@@ -288,103 +352,104 @@ func partETag(dir string, partNumber int) (string, error) {
 // Ordering contract: expectedParts must be strictly ascending by PartNumber.
 // S3 returns InvalidPartOrder otherwise; we mirror it.
 func CompleteMultipartUpload(bucket, key, uploadID string, expectedParts []UploadedPart) (string, int64, error) {
+	lock := uploadLock(uploadID)
+	lock.Lock()
+	defer lock.Unlock()
+
 	up, dir, err := openUpload(bucket, key, uploadID)
 	if err != nil {
 		return "", 0, err
 	}
-	if len(expectedParts) == 0 {
-		return "", 0, ErrInvalidPart
-	}
-	// Validate monotonic part numbers up front — cheap and lets us fail before
-	// touching the filesystem for part lookup.
-	for i := 1; i < len(expectedParts); i++ {
-		if expectedParts[i].PartNumber <= expectedParts[i-1].PartNumber {
-			return "", 0, ErrInvalidPartOrder
-		}
-	}
-
-	// Resolve each expected part by matching on-disk ETag. A mismatch is a
-	// client-observable InvalidPart (the client committed to bytes we cannot
-	// reproduce) — do not silently succeed.
-	stored, err := listParts(dir)
-	if err != nil {
+	if err := checkParts(expectedParts); err != nil {
 		return "", 0, err
 	}
-	storedByNum := make(map[int]UploadedPart, len(stored))
-	for _, p := range stored {
-		storedByNum[p.PartNumber] = p
-	}
-	for _, want := range expectedParts {
-		got, ok := storedByNum[want.PartNumber]
-		if !ok {
-			return "", 0, ErrInvalidPart
-		}
-		if normalizeETag(got.ETag) != normalizeETag(want.ETag) {
-			return "", 0, ErrInvalidPart
-		}
-	}
-
-	// Stream-concatenate into the final object path using a temp file + rename
-	// so a mid-concat crash never leaves a partial object at the target path.
 	finalPath, err := SafeJoin(ObjectsRoot, bucket, key)
 	if err != nil {
 		return "", 0, err
 	}
-	if err := os.MkdirAll(filepath.Dir(finalPath), 0755); err != nil {
+	if err := EnsureParent(bucket, finalPath); err != nil {
 		return "", 0, err
 	}
-	tmp := finalPath + ".mpu.tmp"
-	out, err := os.Create(tmp)
+	out, err := os.CreateTemp(dir, "complete-*.tmp")
 	if err != nil {
 		return "", 0, err
 	}
-	composite := md5.New()
-	var total int64
-	for _, want := range expectedParts {
-		n, partMD5, err := streamPart(out, dir, want.PartNumber)
-		if err != nil {
-			_ = out.Close()
-			_ = os.Remove(tmp)
-			return "", 0, err
-		}
-		composite.Write(partMD5)
-		total += n
-	}
-	if err := out.Close(); err != nil {
-		_ = os.Remove(tmp)
+	defer removeStagedPart(out.Name())
+	etag, total, copyErr := assemble(BudgetWriter(out), dir, expectedParts)
+	if err := errors.Join(copyErr, out.Close()); err != nil {
 		return "", 0, err
 	}
-	if err := os.Rename(tmp, finalPath); err != nil {
-		_ = os.Remove(tmp)
-		return "", 0, err
-	}
-
-	finalETag := fmt.Sprintf("\"%s-%d\"", hex.EncodeToString(composite.Sum(nil)), len(expectedParts))
-
-	// Write the object sidecar so GET/HEAD/LIST see a persistent ETag and
-	// surface any user metadata captured at CreateMultipartUpload time.
-	sidecar := make(map[string]string, len(up.Metadata)+3)
-	for k, v := range up.Metadata {
-		sidecar[k] = v
-	}
-	sidecar["ETag"] = finalETag
-	sidecar["Content-Length"] = strconv.FormatInt(total, 10)
-	sidecar["x-amz-multipart-parts"] = strconv.Itoa(len(expectedParts))
-	raw, err := json.Marshal(sidecar)
+	raw, err := multipartMetadata(up, etag, total, len(expectedParts))
 	if err != nil {
 		return "", 0, err
 	}
-	if err := os.WriteFile(finalPath+".meta", raw, 0644); err != nil {
+	unlock := LockObjectPath(finalPath)
+	err = CommitObject(out.Name(), finalPath, raw, SyncWritesEnabled())
+	unlock()
+	if err != nil {
 		return "", 0, err
 	}
-
 	// Best-effort staging cleanup. A failure here leaves orphan bytes in
 	// UploadsRoot but does NOT fail the complete call: from the client's point
 	// of view the object now exists; the staging dir becomes a janitorial
 	// concern rather than a failure mode.
-	_ = os.RemoveAll(dir)
+	if err := removeUpload(dir); err != nil {
+		slog.Error("remove completed multipart upload", "error", err)
+	}
 
-	return finalETag, total, nil
+	return etag, total, nil
+}
+
+func removeStagedPart(name string) {
+	if err := removeTemp(name); err != nil {
+		slog.Error("remove multipart staging file", "error", err)
+	}
+}
+
+func checkParts(parts []UploadedPart) error {
+	if len(parts) == 0 {
+		return ErrInvalidPart
+	}
+	if len(parts) > MaxPartNumber {
+		return ErrTooManyParts
+	}
+	for i, p := range parts {
+		if p.PartNumber < MinPartNumber || p.PartNumber > MaxPartNumber {
+			return ErrInvalidPart
+		}
+		if i > 0 && p.PartNumber <= parts[i-1].PartNumber {
+			return ErrInvalidPartOrder
+		}
+	}
+	return nil
+}
+
+func assemble(out io.Writer, dir string, parts []UploadedPart) (string, int64, error) {
+	composite := md5.New()
+	var total int64
+	for _, want := range parts {
+		n, digest, err := streamPart(out, dir, want.PartNumber)
+		if err != nil {
+			return "", 0, err
+		}
+		if hex.EncodeToString(digest) != normalizeETag(want.ETag) {
+			return "", 0, ErrInvalidPart
+		}
+		composite.Write(digest)
+		total += n
+	}
+	return fmt.Sprintf("\"%x-%d\"", composite.Sum(nil), len(parts)), total, nil
+}
+
+func multipartMetadata(up *MultipartUpload, etag string, total int64, count int) ([]byte, error) {
+	sidecar := up.Metadata
+	if sidecar == nil {
+		sidecar = make(map[string]string)
+	}
+	sidecar["ETag"] = etag
+	sidecar["Content-Length"] = strconv.FormatInt(total, 10)
+	sidecar["x-amz-multipart-parts"] = strconv.Itoa(count)
+	return json.Marshal(sidecar)
 }
 
 // streamPart copies a part's bytes onto out while also returning the raw MD5
@@ -418,11 +483,25 @@ func normalizeETag(s string) string {
 // missing upload returns ErrNoSuchUpload so the handler can distinguish
 // "already cleaned up" from "never existed" when the client wants to know.
 func AbortMultipartUpload(bucket, key, uploadID string) error {
+	lock := uploadLock(uploadID)
+	lock.Lock()
+	defer lock.Unlock()
+
 	_, dir, err := openUpload(bucket, key, uploadID)
 	if err != nil {
 		return err
 	}
-	return os.RemoveAll(dir)
+	return removeUpload(dir)
+}
+
+func removeUpload(dir string) error {
+	if err := os.RemoveAll(dir); err != nil {
+		return err
+	}
+	if SyncWritesEnabled() {
+		return SyncDir(filepath.Dir(dir))
+	}
+	return nil
 }
 
 // ListMultipartUploads enumerates in-progress uploads in a bucket. Order is

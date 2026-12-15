@@ -95,6 +95,7 @@ func NewStorageRouter(rlCtrl *middleware.RateLimitController, banCtrl *middlewar
 	// All S3 operations below require SigV4 authentication. AuthMiddleware
 	// publishes the authenticated user on the Gin context; the shared storage
 	// handlers read it from there.
+	r.Use(middleware.UploadAdmission(false))
 	r.Use(auth.AuthMiddleware)
 	RegisterStorageRoutes(r)
 

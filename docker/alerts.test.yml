@@ -1,0 +1,51 @@
+rule_files: [alerts.yml]
+evaluation_interval: 1m
+tests:
+  - interval: 1m
+    input_series:
+      - series: 'up{job="bytebucket",instance="down"}'
+        values: '0+0x6 1'
+      - series: 'bytebucket_storage_ready{job="bytebucket",instance="readonly"}'
+        values: '0+0x6 1'
+      - series: 'bytebucket_storage_available_bytes{job="bytebucket",instance="low"}'
+        values: '199+0x6 200'
+      - series: 'bytebucket_storage_min_free_bytes{job="bytebucket",instance="low"}'
+        values: '100+0x7'
+      - series: 'bytebucket_storage_available_inodes{job="bytebucket",instance="low"}'
+        values: '0+0x6 256'
+      - series: 'bytebucket_storage_min_free_inodes{job="bytebucket",instance="low"}'
+        values: '128+0x7'
+      - series: 'bytebucket_storage_available_inodes{job="bytebucket",instance="unsupported"}'
+        values: '-1+0x7'
+      - series: 'bytebucket_storage_min_free_inodes{job="bytebucket",instance="unsupported"}'
+        values: '128+0x7'
+    alert_rule_test:
+      - alertname: ByteBucketUnavailable
+        eval_time: 1m
+        exp_alerts: []
+      - alertname: ByteBucketUnavailable
+        eval_time: 2m
+        exp_alerts:
+          - exp_labels: {job: bytebucket, instance: down, severity: critical}
+            exp_annotations: {summary: 'ByteBucket is unreachable or not ready.'}
+          - exp_labels: {job: bytebucket, instance: readonly, severity: critical}
+            exp_annotations: {summary: 'ByteBucket is unreachable or not ready.'}
+      - alertname: ByteBucketLowDisk
+        eval_time: 5m
+        exp_alerts:
+          - exp_labels: {job: bytebucket, instance: low, severity: warning}
+            exp_annotations: {summary: 'Available disk space is below twice the configured reserve.'}
+      - alertname: ByteBucketLowInodes
+        eval_time: 5m
+        exp_alerts:
+          - exp_labels: {job: bytebucket, instance: low, severity: warning}
+            exp_annotations: {summary: 'Available inodes are below twice the configured reserve.'}
+      - alertname: ByteBucketUnavailable
+        eval_time: 7m
+        exp_alerts: []
+      - alertname: ByteBucketLowDisk
+        eval_time: 7m
+        exp_alerts: []
+      - alertname: ByteBucketLowInodes
+        eval_time: 7m
+        exp_alerts: []

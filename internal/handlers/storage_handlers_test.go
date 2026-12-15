@@ -23,9 +23,9 @@ import (
 func withTempObjectsRoot(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
-	orig := objectsRoot
-	objectsRoot = dir
-	t.Cleanup(func() { objectsRoot = orig })
+	orig, origStorage := objectsRoot, storage.ObjectsRoot
+	objectsRoot, storage.ObjectsRoot = dir, dir
+	t.Cleanup(func() { objectsRoot, storage.ObjectsRoot = orig, origStorage })
 	return dir
 }
 

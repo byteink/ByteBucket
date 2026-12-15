@@ -1,6 +1,8 @@
 package handlers
 
 import (
+	"bytes"
+	"encoding/json"
 	"encoding/xml"
 	"errors"
 	"io"
@@ -13,7 +15,6 @@ import (
 	"ByteBucket/internal/storage"
 
 	"github.com/gin-gonic/gin"
-	"github.com/goccy/go-json"
 )
 
 // initiateMultipartUploadResult is the S3 wire shape returned by
@@ -28,19 +29,54 @@ type initiateMultipartUploadResult struct {
 	UploadID string   `xml:"UploadId"`
 }
 
-// completeMultipartUploadRequestPart mirrors one <Part> element in the
-// CompleteMultipartUpload request body. SDKs send ETag wire-quoted; we
-// normalise on ingest.
+// MaxCompletionBytes leaves room for 10,000 wire-quoted ETags, part numbers
+// and XML framing without granting a control document the object body limit.
+const MaxCompletionBytes = 2 << 20
+
+type completionParts []storage.UploadedPart
+
+// Check the count before decoding each element. A byte limit alone still
+// admits hundreds of thousands of empty elements.
+func (parts *completionParts) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
+	if len(*parts) >= storage.MaxPartNumber {
+		return storage.ErrTooManyParts
+	}
+	var p completeMultipartUploadRequestPart
+	if err := d.DecodeElement(&p, &start); err != nil {
+		return err
+	}
+	*parts = append(*parts, storage.UploadedPart{PartNumber: p.PartNumber, ETag: p.ETag})
+	return nil
+}
+
+func (parts *completionParts) UnmarshalJSON(data []byte) error {
+	d := json.NewDecoder(bytes.NewReader(data))
+	tok, err := d.Token()
+	if err != nil || tok != json.Delim('[') {
+		return errors.New("parts must be an array")
+	}
+	for d.More() {
+		if len(*parts) >= storage.MaxPartNumber {
+			return storage.ErrTooManyParts
+		}
+		var p completeMultipartUploadRequestPart
+		if err := d.Decode(&p); err != nil {
+			return err
+		}
+		*parts = append(*parts, storage.UploadedPart{PartNumber: p.PartNumber, ETag: p.ETag})
+	}
+	// json.Unmarshal validates the closing delimiter before dispatching here.
+	return nil
+}
+
 type completeMultipartUploadRequestPart struct {
 	PartNumber int    `xml:"PartNumber" json:"partNumber"`
 	ETag       string `xml:"ETag" json:"etag"`
 }
 
-// completeMultipartUploadRequest is the root XML document clients POST to
-// finalise an upload. JSON equivalent is accepted on the admin surface.
 type completeMultipartUploadRequest struct {
-	XMLName xml.Name                             `xml:"CompleteMultipartUpload" json:"-"`
-	Parts   []completeMultipartUploadRequestPart `xml:"Part" json:"parts"`
+	XMLName xml.Name        `xml:"CompleteMultipartUpload" json:"-"`
+	Parts   completionParts `xml:"Part" json:"parts"`
 }
 
 type completeMultipartUploadResult struct {
@@ -147,7 +183,7 @@ func CreateMultipartUploadHandler(c *gin.Context) {
 	}
 	up, err := storage.CreateMultipartUpload(bucket, key, meta)
 	if err != nil {
-		respondError(c, http.StatusInternalServerError, "InternalError", "Failed to initiate multipart upload")
+		mapMultipartErr(c, err)
 		return
 	}
 	// Track live multipart sessions for operators. Paired with matching
@@ -188,6 +224,41 @@ func UploadPartHandler(c *gin.Context) {
 	c.Status(http.StatusOK)
 }
 
+func readCompletion(c *gin.Context) (completionParts, bool) {
+	const message = "Multipart completion document exceeds 2 MiB"
+	if c.Request.ContentLength > MaxCompletionBytes {
+		respondError(c, http.StatusRequestEntityTooLarge, "EntityTooLarge", message)
+		return nil, false
+	}
+	raw, err := io.ReadAll(io.LimitReader(c.Request.Body, MaxCompletionBytes+1))
+	var tooLarge *http.MaxBytesError
+	if len(raw) > MaxCompletionBytes || errors.As(err, &tooLarge) {
+		respondError(c, http.StatusRequestEntityTooLarge, "EntityTooLarge", message)
+		return nil, false
+	}
+	if err != nil {
+		respondError(c, http.StatusBadRequest, "IncompleteBody", "Failed to read request body")
+		return nil, false
+	}
+	var req completeMultipartUploadRequest
+	if strings.Contains(c.GetHeader("Content-Type"), "application/json") {
+		err = json.Unmarshal(raw, &req)
+	} else {
+		err = xml.Unmarshal(raw, &req)
+	}
+	switch {
+	case errors.Is(err, storage.ErrTooManyParts):
+		mapMultipartErr(c, err)
+	case err != nil:
+		respondError(c, http.StatusBadRequest, "MalformedXML", "Invalid completion body")
+	case len(req.Parts) == 0:
+		respondError(c, http.StatusBadRequest, "InvalidPart", "No parts supplied")
+	default:
+		return req.Parts, true
+	}
+	return nil, false
+}
+
 // CompleteMultipartUploadHandler handles POST /:bucket/:key?uploadId=X with a
 // CompleteMultipartUpload body. Content-Type selects the parser; JSON is
 // accepted on the admin surface only.
@@ -196,30 +267,9 @@ func CompleteMultipartUploadHandler(c *gin.Context) {
 	key := cleanObjectKey(c)
 	uploadID := c.Query("uploadId")
 
-	raw, err := io.ReadAll(c.Request.Body)
-	if err != nil {
-		respondError(c, http.StatusBadRequest, "IncompleteBody", "Failed to read request body")
+	expected, ok := readCompletion(c)
+	if !ok {
 		return
-	}
-	var req completeMultipartUploadRequest
-	if strings.Contains(c.GetHeader("Content-Type"), "application/json") {
-		if err := json.Unmarshal(raw, &req); err != nil {
-			respondError(c, http.StatusBadRequest, "MalformedXML", "Invalid JSON body")
-			return
-		}
-	} else {
-		if err := xml.Unmarshal(raw, &req); err != nil {
-			respondError(c, http.StatusBadRequest, "MalformedXML", "Invalid XML body")
-			return
-		}
-	}
-	if len(req.Parts) == 0 {
-		respondError(c, http.StatusBadRequest, "InvalidPart", "No parts supplied")
-		return
-	}
-	expected := make([]storage.UploadedPart, 0, len(req.Parts))
-	for _, p := range req.Parts {
-		expected = append(expected, storage.UploadedPart{PartNumber: p.PartNumber, ETag: p.ETag})
 	}
 	finalETag, finalSize, err := storage.CompleteMultipartUpload(bucket, key, uploadID, expected)
 	if err != nil {
@@ -319,6 +369,10 @@ func ListMultipartUploadsHandler(c *gin.Context) {
 // because it flows straight into an XML body that SDKs may log.
 func mapMultipartErr(c *gin.Context, err error) {
 	switch {
+	case errors.Is(err, storage.ErrTooManyUploads), storage.IsCapacityError(err):
+		respondError(c, http.StatusServiceUnavailable, "SlowDown", "Multipart upload capacity exhausted")
+	case errors.Is(err, storage.ErrTooManyParts):
+		respondError(c, http.StatusBadRequest, "TooManyParts", "At most 10000 parts are allowed")
 	case errors.Is(err, storage.ErrNoSuchUpload):
 		respondError(c, http.StatusNotFound, "NoSuchUpload", "The specified upload does not exist")
 	case errors.Is(err, storage.ErrInvalidPart):

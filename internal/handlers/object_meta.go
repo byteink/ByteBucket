@@ -5,14 +5,16 @@ import (
 	"encoding/hex"
 	"hash"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"strings"
 	"time"
 
-	"github.com/goccy/go-json"
+	"ByteBucket/internal/storage"
 
 	"github.com/gin-gonic/gin"
+	"github.com/goccy/go-json"
 )
 
 // etagMetaKey is the metadata-sidecar key under which the S3 ETag is stored.
@@ -56,23 +58,29 @@ func formatETag(h hash.Hash) string {
 // next read is O(metadata). The small IO cost is paid once per legacy
 // object; we accept it over a full offline migration step.
 func loadOrBackfillETag(objectPath string) (string, error) {
+	metadata, err := metadataWithETag(objectPath)
+	return metadata[etagMetaKey], err
+}
+
+// The caller holds the object lock through the read and any legacy backfill.
+func metadataWithETag(objectPath string) (map[string]string, error) {
 	metadataPath := objectPath + ".meta"
 
 	var metadata map[string]string
 	if data, err := os.ReadFile(metadataPath); err == nil {
 		if err := json.Unmarshal(data, &metadata); err != nil {
-			return "", err
+			return nil, err
 		}
 		if tag, ok := metadata[etagMetaKey]; ok && tag != "" {
-			return tag, nil
+			return metadata, nil
 		}
 	} else if !os.IsNotExist(err) {
-		return "", err
+		return nil, err
 	}
 
 	tag, err := computeFileETag(objectPath)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	if metadata == nil {
 		metadata = make(map[string]string, 1)
@@ -80,16 +88,13 @@ func loadOrBackfillETag(objectPath string) (string, error) {
 	metadata[etagMetaKey] = tag
 	raw, err := json.Marshal(metadata)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	// Best-effort persistence: a write failure must not mask the ETag from
-	// the caller. The legacy object remains correct; the next read will
-	// retry the backfill. No hidden error swallowing — the operator sees
-	// it in the next failed write.
-	if err := os.WriteFile(metadataPath, raw, 0644); err != nil {
-		return tag, nil
+	// A read-only legacy volume can still serve the computed ETag.
+	if err := storage.WriteSidecar(metadataPath, raw); err != nil {
+		slog.Warn("ETag backfill failed", "error", err)
 	}
-	return tag, nil
+	return metadata, nil
 }
 
 // applyMetadataHeaders copies persisted metadata onto the response headers,
@@ -113,4 +118,22 @@ func applyMetadataHeaders(c *gin.Context, metadata map[string]string) {
 			c.Header(key, value)
 		}
 	}
+}
+
+// A request may have been authorized before a private replacement was committed.
+// Check the ACL again under the same lock that pins the returned generation.
+func snapshotAllowed(c *gin.Context, path string) bool {
+	if storage.RecoveryRequired() {
+		respondError(c, http.StatusServiceUnavailable, "ServiceUnavailable", "Storage recovery required")
+		return false
+	}
+	if c.GetString("authMethod") != "anonymous" {
+		return true
+	}
+	acl, err := storage.EffectiveObjectACL(c.Param("bucket"), path)
+	if err != nil || !storage.IsPublicRead(acl) {
+		respondError(c, http.StatusForbidden, "AccessDenied", "Access denied")
+		return false
+	}
+	return true
 }

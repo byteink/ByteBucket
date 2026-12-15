@@ -81,11 +81,7 @@ func PutBucketCORS(bucket string, cfg *BucketCORSConfig) error {
 	if err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0644); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
+	return WriteSidecar(path, data)
 }
 
 // DeleteBucketCORS removes a bucket's CORS config. Returns

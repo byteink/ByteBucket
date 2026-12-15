@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"ByteBucket/internal/storage"
 	"io/fs"
 	"net/http"
 	"os"
@@ -100,7 +101,7 @@ func computeStorageStats() (perBucket []bucketSize, objects int64, err error) {
 		return nil, 0, err
 	}
 	for _, e := range entries {
-		if !e.IsDir() {
+		if !e.IsDir() || e.Name() == storage.JournalDir {
 			continue
 		}
 		o, b, walkErr := walkBucketObjects(filepath.Join(objectsRoot, e.Name()))

@@ -1,8 +1,8 @@
 package handlers
 
 import (
+	"ByteBucket/internal/storage"
 	"fmt"
-	"hash/fnv"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -28,11 +28,7 @@ func (r *competingUploadReader) Read(p []byte) (int, error) {
 		r.competed = true
 		// Fail instead of deadlocking if an upload still holds its stripe
 		// while a slow body prevents a competing request from committing.
-		h := fnv.New32a()
-		if _, err := h.Write([]byte(filepath.Join(objectsRoot, r.bucket, r.key))); err != nil {
-			return 0, err
-		}
-		stripe := &objectLocks[h.Sum32()%objectLockStripes]
+		stripe := storage.ObjectStripe(filepath.Join(objectsRoot, r.bucket, r.key))
 		if !stripe.TryLock() {
 			return 0, fmt.Errorf("object stripe held while reading request body")
 		}

@@ -229,13 +229,17 @@ func PutObjectACLHandler(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if info, err := os.Stat(objectPath); err != nil || info.IsDir() {
-		respondError(c, http.StatusNotFound, "NoSuchKey", "Object not found")
-		return
-	}
 	canned, err := readCannedACLFromAclSubresource(c)
 	if err != nil {
 		respondError(c, http.StatusBadRequest, "InvalidArgument", "Invalid ACL: "+err.Error())
+		return
+	}
+	defer lockObjectPath(objectPath)()
+	if !snapshotAllowed(c, objectPath) {
+		return
+	}
+	if info, err := os.Stat(objectPath); err != nil || info.IsDir() {
+		respondError(c, http.StatusNotFound, "NoSuchKey", "Object not found")
 		return
 	}
 	prior, _ := storage.EffectiveObjectACL(bucket, objectPath)
@@ -253,6 +257,10 @@ func GetObjectACLHandler(c *gin.Context) {
 	key := strings.TrimPrefix(filepath.Clean(c.Param("objectKey")), "/")
 	objectPath, ok := resolvePath(c, bucket, key)
 	if !ok {
+		return
+	}
+	defer lockObjectPath(objectPath)()
+	if !snapshotAllowed(c, objectPath) {
 		return
 	}
 	if info, err := os.Stat(objectPath); err != nil || info.IsDir() {

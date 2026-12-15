@@ -13,7 +13,6 @@ import (
 	"ByteBucket/internal/storage"
 
 	"github.com/gin-gonic/gin"
-	"github.com/goccy/go-json"
 )
 
 // UploadObjectHandler handles object uploads by reading the raw request body.
@@ -46,7 +45,7 @@ func UploadObjectHandler(c *gin.Context) {
 
 	staged, err := stageObjectWrite(dstPath, c.Request.Body)
 	if err != nil {
-		respondError(c, http.StatusInternalServerError, "InternalError", "Error saving object")
+		objectWriteError(c, err, "Error saving object")
 		return
 	}
 	defer staged.cleanup()
@@ -69,7 +68,7 @@ func UploadObjectHandler(c *gin.Context) {
 
 	etag, written, err := staged.commit(bucketName, dstPath, metadata)
 	if err != nil {
-		respondError(c, http.StatusInternalServerError, "InternalError", "Error saving object")
+		objectWriteError(c, err, "Error saving object")
 		return
 	}
 	middleware.RecordObjectUpload(bucketName, written)
@@ -133,18 +132,21 @@ func finalizeObjectWrite(bucketName, dstPath string, src io.Reader, meta map[str
 	return staged.commit(bucketName, dstPath, meta)
 }
 
-// fsyncDir flushes a directory entry to stable storage so a rename into it is
-// durable across a crash.
-func fsyncDir(dir string) error {
-	d, err := os.Open(dir)
+// Opening the file pins its inode, so streaming never holds a mutation lock.
+func openDownload(c *gin.Context, filePath string) (*os.File, os.FileInfo, string) {
+	defer lockObjectPath(filePath)()
+	info, metadata := snapshotMetadata(c, filePath)
+	if metadata == nil {
+		return nil, nil, ""
+	}
+
+	f, err := os.Open(filePath)
 	if err != nil {
-		return err
+		respondError(c, http.StatusInternalServerError, "InternalError", "Error opening object")
+		return nil, nil, ""
 	}
-	if err := d.Sync(); err != nil {
-		_ = d.Close()
-		return err
-	}
-	return d.Close()
+	applyMetadataHeaders(c, metadata)
+	return f, info, metadata[etagMetaKey]
 }
 
 // DownloadObjectHandler serves an object (file) from the specified bucket.
@@ -159,38 +161,11 @@ func DownloadObjectHandler(c *gin.Context) {
 		return
 	}
 
-	info, err := os.Stat(filePath)
-	if err != nil {
-		respondError(c, http.StatusNotFound, "NoSuchKey", "Object not found")
+	f, info, etag := openDownload(c, filePath)
+	if f == nil {
 		return
 	}
-
-	// Browsers must not MIME-sniff stored bytes. Without nosniff an attacker
-	// with write access to a public-read bucket could upload an HTML payload
-	// labelled as image/jpeg and have any viewer execute it inline. Set
-	// before emitting the file so even an early flush carries it.
-	c.Header("X-Content-Type-Options", "nosniff")
-
-	// Backfill the ETag before emitting headers so legacy objects — written
-	// before ETag persistence — still return a correct, wire-shaped value.
-	etag, err := loadOrBackfillETag(filePath)
-	if err != nil {
-		respondError(c, http.StatusInternalServerError, "InternalError", "Error resolving ETag")
-		return
-	}
-
-	metadataPath := filePath + ".meta"
-	if stat, err := os.Stat(metadataPath); err == nil && !stat.IsDir() {
-		if data, err := os.ReadFile(metadataPath); err == nil {
-			var metadata map[string]string
-			if err := json.Unmarshal(data, &metadata); err == nil {
-				applyMetadataHeaders(c, metadata)
-			}
-		}
-	}
-	// Always emit the canonical ETag; applyMetadataHeaders may have written
-	// nothing for pre-migration objects whose sidecar lacked the key.
-	c.Header("ETag", etag)
+	defer func() { _ = f.Close() }()
 
 	// Drop the sidecar Content-Length: ServeContent recomputes it from the
 	// open file and, on a 206, must report the slice length — not the full
@@ -233,13 +208,6 @@ func DownloadObjectHandler(c *gin.Context) {
 		// Leave the header in place; ServeContent re-parses it and produces
 		// the 206 with the correct Content-Range/Content-Length.
 	}
-
-	f, err := os.Open(filePath)
-	if err != nil {
-		respondError(c, http.StatusInternalServerError, "InternalError", "Error opening object")
-		return
-	}
-	defer func() { _ = f.Close() }()
 
 	// ServeContent owns satisfiable single/multi-range streaming: 206 status,
 	// Content-Range, Accept-Ranges, and If-Range. It streams the requested
@@ -389,6 +357,10 @@ func removeObject(bucketName, objectKey string) error {
 	// Same stripe lock as finalizeObjectWrite so a delete cannot land between a
 	// concurrent write's object rename and its sidecar write.
 	defer lockObjectPath(filePath)()
+	defer storage.LockBucketTree(bucketName)()
+	if storage.RecoveryRequired() {
+		return errors.New("recovery required")
+	}
 
 	// Capture size before removal so the gauge can be decremented. A Stat
 	// error (e.g. concurrent delete) is non-fatal — skip the gauge update.
@@ -404,23 +376,10 @@ func removeObject(bucketName, objectKey string) error {
 		middleware.ObjectsBytesTotal.WithLabelValues(bucketName).Sub(float64(removedBytes))
 	}
 
-	// Best-effort metadata sidecar cleanup; a missing sidecar is not an error.
-	_ = os.Remove(filePath + ".meta")
-
-	// Collapse now-empty parent directories up to the bucket root. Stop on
-	// the first non-empty dir or any error so we never remove unrelated
-	// content or the bucket root itself.
-	parentDir := filepath.Dir(filePath)
-	for parentDir != bucketDir && parentDir != "/" {
-		entries, err := os.ReadDir(parentDir)
-		if err != nil || len(entries) > 0 {
-			break
-		}
-		if err := os.Remove(parentDir); err != nil {
-			break
-		}
-		parentDir = filepath.Dir(parentDir)
+	if err := dropSidecar(filePath); err != nil {
+		return err
 	}
+	pruneObjectPrefix(bucketDir, filePath)
 	middleware.RecordObjectDelete(bucketName)
 	return nil
 }
@@ -437,47 +396,14 @@ func GetObjectMetadataHandler(c *gin.Context) {
 	if !ok {
 		return
 	}
-	metadataPath := objectPath + ".meta"
-
-	// Same nosniff guard as DownloadObjectHandler — HEAD must mirror the
-	// security headers GET would emit so clients that probe with HEAD
-	// before downloading do not see inconsistent guarantees.
-	c.Header("X-Content-Type-Options", "nosniff")
-
-	if _, err := os.Stat(metadataPath); os.IsNotExist(err) {
-		respondError(c, http.StatusNotFound, "NoSuchKey", "Metadata not found")
+	unlock := lockObjectPath(objectPath)
+	info, metadata := snapshotMetadata(c, objectPath)
+	unlock()
+	if metadata == nil {
 		return
 	}
-
-	data, err := os.ReadFile(metadataPath)
-	if err != nil {
-		respondError(c, http.StatusInternalServerError, "InternalError", "Error opening metadata file")
-		return
-	}
-
-	var metadata map[string]string
-	if err := json.Unmarshal(data, &metadata); err != nil {
-		respondError(c, http.StatusInternalServerError, "InternalError", "Error decoding metadata")
-		return
-	}
-
-	// The sidecar only records what the client sent; the file's own mtime is
-	// the authoritative Last-Modified when the upload carried none.
 	if !hasMetaKey(metadata, "last-modified") {
-		if info, statErr := os.Stat(objectPath); statErr == nil {
-			metadata["last-modified"] = info.ModTime().UTC().Format(http.TimeFormat)
-		}
-	}
-
-	// Backfill the ETag in-place so HEAD responses and the JSON body always
-	// include it, even for objects predating ETag persistence.
-	if tag := metadata[etagMetaKey]; tag == "" {
-		backfilled, err := loadOrBackfillETag(objectPath)
-		if err != nil {
-			respondError(c, http.StatusInternalServerError, "InternalError", "Error resolving ETag")
-			return
-		}
-		metadata[etagMetaKey] = backfilled
+		metadata["last-modified"] = info.ModTime().UTC().Format(http.TimeFormat)
 	}
 
 	if c.Request.Method == http.MethodHead {
@@ -501,4 +427,60 @@ func hasMetaKey(metadata map[string]string, name string) bool {
 		}
 	}
 	return false
+}
+
+// Caller holds the lock until it has pinned the data file or captured HEAD.
+func snapshotMetadata(c *gin.Context, path string) (os.FileInfo, map[string]string) {
+	if !snapshotAllowed(c, path) {
+		return nil, nil
+	}
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		respondError(c, http.StatusNotFound, "NoSuchKey", "Object not found")
+		return nil, nil
+	}
+	metadata, err := metadataWithETag(path)
+	if err != nil {
+		respondError(c, http.StatusInternalServerError, "InternalError", "Error resolving object metadata")
+		return nil, nil
+	}
+	c.Header("X-Content-Type-Options", "nosniff")
+	return info, metadata
+}
+
+func objectWriteError(c *gin.Context, err error, message string) {
+	if storage.IsCapacityError(err) || storage.RecoveryRequired() {
+		c.Header("Retry-After", "1")
+		respondError(c, http.StatusServiceUnavailable, "SlowDown", "Storage unavailable")
+		return
+	}
+	respondError(c, http.StatusInternalServerError, "InternalError", message)
+}
+
+func dropSidecar(filePath string) error {
+	// Persist the unlink before dropping any private ACL override.
+	if storage.SyncWritesEnabled() {
+		if err := storage.SyncDir(filepath.Dir(filePath)); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+	if err := os.Remove(filePath + ".meta"); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+
+	return nil
+}
+
+func pruneObjectPrefix(bucketDir, filePath string) {
+	// Collapse now-empty parent directories up to the bucket root. Stop on
+	// the first non-empty dir or any error so we never remove unrelated
+	// content or the bucket root itself.
+	parentDir := filepath.Dir(filePath)
+	for n := len(filePath); n > 0 && parentDir != bucketDir && parentDir != "/"; n-- {
+
+		if err := os.Remove(parentDir); err != nil {
+			break
+		}
+		parentDir = filepath.Dir(parentDir)
+	}
 }

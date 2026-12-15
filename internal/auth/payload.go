@@ -23,7 +23,7 @@ func serveVerifiedPayload(c *gin.Context, payloadHash string) {
 	}
 	file, err := openPayloadSpool()
 	if err != nil {
-		abortWithError(c, http.StatusInternalServerError, "InternalError", "Error staging request body")
+		abortSpoolError(c, err)
 		return
 	}
 	defer closePayloadSpool(file)
@@ -59,12 +59,12 @@ func unlinkPayloadSpool(file *os.File) (*os.File, error) {
 func verifyPayloadSpool(c *gin.Context, file *os.File, wantHash string) bool {
 	digest := sha256.New()
 	source := &payloadReader{reader: c.Request.Body}
-	_, err := io.CopyBuffer(io.MultiWriter(file, digest), source, make([]byte, payloadBufferSize))
+	_, err := io.CopyBuffer(io.MultiWriter(storage.BudgetWriter(file), digest), source, make([]byte, payloadBufferSize))
 	if err != nil {
 		if source.err != nil {
 			abortWithError(c, http.StatusBadRequest, "IncompleteBody", "Failed to read request body")
 		} else {
-			abortWithError(c, http.StatusInternalServerError, "InternalError", "Error staging request body")
+			abortSpoolError(c, err)
 		}
 		return false
 	}
@@ -73,7 +73,7 @@ func verifyPayloadSpool(c *gin.Context, file *os.File, wantHash string) bool {
 		return false
 	}
 	if _, err := file.Seek(0, io.SeekStart); err != nil {
-		abortWithError(c, http.StatusInternalServerError, "InternalError", "Error staging request body")
+		abortSpoolError(c, err)
 		return false
 	}
 	return true
@@ -96,4 +96,13 @@ func (r *payloadReader) Read(p []byte) (int, error) {
 		r.err = err
 	}
 	return n, err
+}
+
+func abortSpoolError(c *gin.Context, err error) {
+	if storage.IsCapacityError(err) {
+		c.Header("Retry-After", "1")
+		abortWithError(c, http.StatusServiceUnavailable, "SlowDown", "Insufficient storage capacity")
+		return
+	}
+	abortWithError(c, http.StatusInternalServerError, "InternalError", "Error staging request body")
 }

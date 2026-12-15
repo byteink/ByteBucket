@@ -16,8 +16,8 @@ import (
 
 func TestSyncWrites_DefaultOn(t *testing.T) {
 	prev := syncWritesEnabled()
-	t.Cleanup(func() { syncWrites.Store(prev) })
-	syncWrites.Store(true)
+	t.Cleanup(func() { storage.SetSyncWrites(prev) })
+	storage.SetSyncWrites(true)
 	if !syncWritesEnabled() {
 		t.Fatal("sync writes must default on")
 	}
@@ -28,11 +28,11 @@ func TestSyncWrites_DefaultOn(t *testing.T) {
 func TestSyncWrites_ContentCorrectBothModes(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	prev := syncWritesEnabled()
-	t.Cleanup(func() { syncWrites.Store(prev) })
+	t.Cleanup(func() { storage.SetSyncWrites(prev) })
 
 	for _, on := range []bool{true, false} {
 		withTempObjectsRoot(t)
-		syncWrites.Store(on)
+		storage.SetSyncWrites(on)
 		body := []byte("durable-or-not")
 		if w := putObject(t, "durbkt", "k.txt", body); w.Code != http.StatusOK {
 			t.Fatalf("on=%v put: %d", on, w.Code)
@@ -47,7 +47,7 @@ func TestSyncWrites_ContentCorrectBothModes(t *testing.T) {
 func TestSyncWritesHandler_PersistsAndReads(t *testing.T) {
 	setupHandlerStore(t)
 	prev := syncWritesEnabled()
-	t.Cleanup(func() { syncWrites.Store(prev) })
+	t.Cleanup(func() { storage.SetSyncWrites(prev) })
 
 	put := func(enabled bool) {
 		gin.SetMode(gin.TestMode)
@@ -70,7 +70,7 @@ func TestSyncWritesHandler_PersistsAndReads(t *testing.T) {
 		t.Fatalf("setting must persist, got %q", raw)
 	}
 	// A fresh process state (default on) must adopt the persisted override.
-	syncWrites.Store(true)
+	storage.SetSyncWrites(true)
 	eff, err := InitSyncWritesFromStore()
 	if err != nil || eff {
 		t.Fatalf("persisted override must win at startup: eff=%v err=%v", eff, err)

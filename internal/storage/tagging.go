@@ -104,11 +104,7 @@ func SetObjectTags(objectPath string, tags []ObjectTag) error {
 		return err
 	}
 	path := objectTagsPath(objectPath)
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0644); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
+	return WriteSidecar(path, data)
 }
 
 // DeleteObjectTags removes an object's tag sidecar. A missing sidecar is not

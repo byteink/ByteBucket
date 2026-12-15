@@ -11,8 +11,10 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 
 	"ByteBucket/internal/middleware"
+	"ByteBucket/internal/storage"
 
 	"github.com/goccy/go-json"
 )
@@ -26,11 +28,15 @@ type stagedObject struct {
 }
 
 func stageObjectWrite(dstPath string, src io.Reader) (staged *stagedObject, err error) {
-	dir := filepath.Dir(dstPath)
-	if err := os.MkdirAll(dir, 0755); err != nil {
+	rel, err := filepath.Rel(objectsRoot, dstPath)
+	if err != nil {
 		return nil, err
 	}
-	tmp, err := os.CreateTemp(dir, ".upload-*")
+	bucket, _, _ := strings.Cut(rel, "/")
+	if err := storage.EnsureParent(bucket, dstPath); err != nil {
+		return nil, err
+	}
+	tmp, err := storage.StageFile()
 	if err != nil {
 		return nil, err
 	}
@@ -49,7 +55,7 @@ func stageObjectWrite(dstPath string, src io.Reader) (staged *stagedObject, err 
 func (s *stagedObject) read(tmp *os.File, src io.Reader) error {
 	crcHasher := crc32.NewIEEE()
 	md5Hasher := md5.New()
-	written, err := io.Copy(io.MultiWriter(tmp, crcHasher, md5Hasher), src)
+	written, err := io.Copy(io.MultiWriter(storage.BudgetWriter(tmp), crcHasher, md5Hasher), src)
 	if err != nil {
 		return err
 	}
@@ -72,14 +78,6 @@ func (s *stagedObject) read(tmp *os.File, src io.Reader) error {
 
 // The caller holds the same object stripe as deletion and predicate checks.
 func (s *stagedObject) commit(bucketName, dstPath string, meta map[string]string) (string, int64, error) {
-	if err := os.Rename(s.path, dstPath); err != nil {
-		return "", 0, err
-	}
-	if s.durable {
-		if err := fsyncDir(filepath.Dir(dstPath)); err != nil {
-			return "", 0, err
-		}
-	}
 	meta["x-amz-checksum-crc32"] = s.checksum
 	meta[etagMetaKey] = s.etag
 	meta["Content-Length"] = strconv.FormatInt(s.written, 10)
@@ -87,7 +85,7 @@ func (s *stagedObject) commit(bucketName, dstPath string, meta map[string]string
 	if err != nil {
 		return "", 0, err
 	}
-	if err := os.WriteFile(dstPath+".meta", metadataJSON, 0644); err != nil {
+	if err := storage.CommitObject(s.path, dstPath, metadataJSON, s.durable); err != nil {
 		return "", 0, err
 	}
 	middleware.ObjectsBytesTotal.WithLabelValues(bucketName).Add(float64(s.written))

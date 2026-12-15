@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"ByteBucket/internal/middleware"
+	"ByteBucket/internal/storage"
 
 	"github.com/gin-gonic/gin"
 )
@@ -170,6 +171,27 @@ func TestAdminRouterMountsIPBanConfig(t *testing.T) {
 		r.ServeHTTP(w, httptest.NewRequest(m, "/api/config/ipban", nil))
 		if w.Code != http.StatusUnauthorized {
 			t.Errorf("anonymous %s /api/config/ipban = %d, want 401", m, w.Code)
+		}
+	}
+}
+
+func TestStorageReadiness(t *testing.T) {
+	old, uploads := storage.ObjectsRoot, storage.UploadsRoot
+	t.Cleanup(func() { storage.ObjectsRoot, storage.UploadsRoot = old, uploads })
+	storage.ObjectsRoot = t.TempDir()
+	rl := middleware.NewRateLimitController(middleware.RateLimitConfig{})
+	for _, router := range []*gin.Engine{NewStorageRouter(rl, middleware.NewIPBanController(middleware.DefaultIPBanConfig())), NewAdminRouter(rl)} {
+		storage.UploadsRoot = t.TempDir()
+		for _, tc := range []struct {
+			url  string
+			code int
+		}{{"/health?ready=1", 200}, {"/health", 200}, {"/health?ready=1", 503}} {
+			w := httptest.NewRecorder()
+			router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, tc.url, nil))
+			if w.Code != tc.code {
+				t.Errorf("%s got %d want %d", tc.url, w.Code, tc.code)
+			}
+			storage.UploadsRoot = storage.ObjectsRoot + "/missing"
 		}
 	}
 }

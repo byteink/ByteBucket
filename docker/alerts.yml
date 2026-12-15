@@ -1,0 +1,20 @@
+groups:
+  - name: bytebucket
+    rules:
+      - alert: ByteBucketUnavailable
+        expr: up{job="bytebucket"} == 0 or bytebucket_storage_ready == 0
+        for: 2m
+        labels: {severity: critical}
+        annotations: {summary: 'ByteBucket is unreachable or not ready.'}
+      - alert: ByteBucketLowDisk
+        expr: bytebucket_storage_available_bytes < 2 * bytebucket_storage_min_free_bytes
+        for: 5m
+        labels: {severity: warning}
+        annotations: {summary: 'Available disk space is below twice the configured reserve.'}
+      - alert: ByteBucketLowInodes
+        expr: |
+          bytebucket_storage_available_inodes >= 0
+          and bytebucket_storage_available_inodes < 2 * bytebucket_storage_min_free_inodes
+        for: 5m
+        labels: {severity: warning}
+        annotations: {summary: 'Available inodes are below twice the configured reserve.'}

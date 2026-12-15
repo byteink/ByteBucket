@@ -34,54 +34,21 @@ func CopyObjectHandler(c *gin.Context) {
 	dstBucket := c.Param("bucket")
 	dstKey := strings.TrimPrefix(filepath.Clean(c.Param("objectKey")), "/")
 
-	srcBucket, srcKey, ok := parseCopySource(c)
+	srcPath, directive, ok := resolveCopySource(c, dstBucket, dstKey)
 	if !ok {
 		return
 	}
-
-	srcPath, ok := resolvePath(c, srcBucket, srcKey)
-	if !ok {
-		return
-	}
-	if info, err := os.Stat(srcPath); err != nil || info.IsDir() {
-		respondError(c, http.StatusNotFound, "NoSuchKey", "Source object not found")
-		return
-	}
-
-	directive := strings.ToUpper(strings.TrimSpace(c.GetHeader("x-amz-metadata-directive")))
-	if directive == "" {
-		directive = "COPY"
-	}
-	if directive != "COPY" && directive != "REPLACE" {
-		respondError(c, http.StatusBadRequest, "InvalidArgument", "Invalid x-amz-metadata-directive")
-		return
-	}
-
-	// Copying an object onto itself with no metadata change is a no-op AWS
-	// rejects outright; only a REPLACE (which mutates metadata) is legal.
-	if srcBucket == dstBucket && srcKey == dstKey && directive == "COPY" {
-		respondError(c, http.StatusBadRequest, "InvalidRequest",
-			"Copy to self requires the REPLACE metadata directive")
-		return
-	}
-
 	cannedACL, ok := resolveCannedACL(c)
 	if !ok {
 		return
 	}
 
-	meta, ok := buildCopyMetadata(c, srcPath, directive)
-	if !ok {
+	src, meta := openCopySource(c, srcPath, directive)
+	if src == nil {
 		return
 	}
 	if cannedACL != "" {
 		meta["acl"] = cannedACL
-	}
-
-	src, err := os.Open(srcPath)
-	if err != nil {
-		respondError(c, http.StatusInternalServerError, "InternalError", "Error reading source object")
-		return
 	}
 	defer func() { _ = src.Close() }()
 
@@ -94,7 +61,7 @@ func CopyObjectHandler(c *gin.Context) {
 	}
 	etag, written, err := finalizeObjectWrite(dstBucket, dstPath, src, meta)
 	if err != nil {
-		respondError(c, http.StatusInternalServerError, "InternalError", "Error copying object")
+		objectWriteError(c, err, "Error copying object")
 		return
 	}
 	middleware.RecordObjectUpload(dstBucket, written)
@@ -106,6 +73,36 @@ func CopyObjectHandler(c *gin.Context) {
 	c.Header("ETag", etag)
 	result := copyObjectResult{ETag: etag, LastModified: time.Now().UTC().Format(time.RFC3339)}
 	respondXMLOrJSON(c, http.StatusOK, result, result)
+}
+
+func resolveCopySource(c *gin.Context, dstBucket, dstKey string) (string, string, bool) {
+	srcBucket, srcKey, ok := parseCopySource(c)
+	if !ok {
+		return "", "", false
+	}
+
+	srcPath, ok := resolvePath(c, srcBucket, srcKey)
+	if !ok {
+		return "", "", false
+	}
+	directive := strings.ToUpper(strings.TrimSpace(c.GetHeader("x-amz-metadata-directive")))
+	if directive == "" {
+		directive = "COPY"
+	}
+	if directive != "COPY" && directive != "REPLACE" {
+		respondError(c, http.StatusBadRequest, "InvalidArgument", "Invalid x-amz-metadata-directive")
+		return "", "", false
+	}
+
+	// Copying an object onto itself with no metadata change is a no-op AWS
+	// rejects outright; only a REPLACE (which mutates metadata) is legal.
+	if srcBucket == dstBucket && srcKey == dstKey && directive == "COPY" {
+		respondError(c, http.StatusBadRequest, "InvalidRequest",
+			"Copy to self requires the REPLACE metadata directive")
+		return "", "", false
+	}
+
+	return srcPath, directive, true
 }
 
 // parseCopySource decodes the x-amz-copy-source header into a validated source
@@ -178,4 +175,29 @@ func buildCopyMetadata(c *gin.Context, srcPath, directive string) (map[string]st
 		}
 	}
 	return meta, true
+}
+
+// Release the source lock before taking the destination lock, including on self-copy.
+func openCopySource(c *gin.Context, srcPath, directive string) (*os.File, map[string]string) {
+	defer lockObjectPath(srcPath)()
+	if !snapshotAllowed(c, srcPath) {
+		return nil, nil
+	}
+	if info, err := os.Stat(srcPath); err != nil || info.IsDir() {
+		respondError(c, http.StatusNotFound, "NoSuchKey", "Source object not found")
+		return nil, nil
+	}
+
+	meta, ok := buildCopyMetadata(c, srcPath, directive)
+	if !ok {
+		return nil, nil
+	}
+
+	src, err := os.Open(srcPath)
+	if err != nil {
+		respondError(c, http.StatusInternalServerError, "InternalError", "Error reading source object")
+		return nil, nil
+	}
+
+	return src, meta
 }

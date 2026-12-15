@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io/fs"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -21,6 +22,10 @@ import (
 
 // HealthHandler returns a simple JSON status.
 func HealthHandler(c *gin.Context) {
+	if c.Query("ready") == "1" && !middleware.StorageReady() {
+		respondError(c, http.StatusServiceUnavailable, "ServiceUnavailable", "Storage unavailable")
+		return
+	}
 	c.JSON(http.StatusOK, gin.H{"status": "ok"})
 }
 
@@ -65,30 +70,7 @@ func CreateBucketHandler(c *gin.Context) {
 	}
 
 	if fileInfo, err := os.Stat(bucketPath); err == nil && fileInfo.IsDir() {
-		// BucketAlreadyOwnedByYou keeps the bespoke XML shape with BucketName
-		// because the AWS SDK surfaces it to user code; we preserve the wire
-		// format here rather than collapsing into respondError's generic body.
-		if wantsJSON(c) {
-			c.AbortWithStatusJSON(http.StatusConflict, gin.H{
-				"code":       "BucketAlreadyOwnedByYou",
-				"message":    "Your previous request to create the named bucket succeeded and you already own it.",
-				"bucketName": bucketName,
-			})
-			return
-		}
-		c.XML(http.StatusConflict, struct {
-			XMLName    xml.Name `xml:"Error"`
-			Code       string   `xml:"Code"`
-			Message    string   `xml:"Message"`
-			BucketName string   `xml:"BucketName"`
-			RequestId  string   `xml:"RequestId"`
-			HostId     string   `xml:"HostId"`
-		}{
-			Code:       "BucketAlreadyOwnedByYou",
-			Message:    "Your previous request to create the named bucket succeeded and you already own it.",
-			BucketName: bucketName,
-			RequestId:  middleware.RequestID(c),
-		})
+		respondBucketExists(c, bucketName)
 		return
 	}
 
@@ -127,6 +109,41 @@ func CreateBucketHandler(c *gin.Context) {
 	})
 }
 
+func respondBucketExists(c *gin.Context, bucketName string) {
+	// BucketAlreadyOwnedByYou keeps the bespoke XML shape with BucketName
+	// because the AWS SDK surfaces it to user code; we preserve the wire
+	// format here rather than collapsing into respondError's generic body.
+	if wantsJSON(c) {
+		c.AbortWithStatusJSON(http.StatusConflict, gin.H{
+			"code":       "BucketAlreadyOwnedByYou",
+			"message":    "Your previous request to create the named bucket succeeded and you already own it.",
+			"bucketName": bucketName,
+		})
+		return
+	}
+	c.XML(http.StatusConflict, struct {
+		XMLName    xml.Name `xml:"Error"`
+		Code       string   `xml:"Code"`
+		Message    string   `xml:"Message"`
+		BucketName string   `xml:"BucketName"`
+		RequestId  string   `xml:"RequestId"`
+		HostId     string   `xml:"HostId"`
+	}{
+		Code:       "BucketAlreadyOwnedByYou",
+		Message:    "Your previous request to create the named bucket succeeded and you already own it.",
+		BucketName: bucketName,
+		RequestId:  middleware.RequestID(c),
+	})
+}
+
+func bucketOwnerID(c *gin.Context) string {
+	value, _ := c.Get("user")
+	if u, ok := value.(*storage.User); ok && u != nil {
+		return u.AccessKeyID
+	}
+	return ""
+}
+
 // ListBucketsHandler returns a list of buckets.
 func ListBucketsHandler(c *gin.Context) {
 	entries, err := os.ReadDir(objectsRoot)
@@ -145,7 +162,7 @@ func ListBucketsHandler(c *gin.Context) {
 	}
 	var buckets []Bucket
 	for _, entry := range entries {
-		if !entry.IsDir() {
+		if !entry.IsDir() || entry.Name() == storage.JournalDir {
 			continue
 		}
 		info, err := entry.Info()
@@ -175,17 +192,7 @@ func ListBucketsHandler(c *gin.Context) {
 		ID          string `xml:"ID" json:"id"`
 		DisplayName string `xml:"DisplayName" json:"displayName"`
 	}
-	// Owner reflects the authenticated caller. Auth middleware publishes the
-	// storage.User on the context; we fall back to empty strings only if the
-	// handler is ever reached without auth — the routers today prevent that,
-	// but a nil assertion would mask a configuration error and is not worth
-	// the panic risk on a response path.
-	var ownerID string
-	if v, ok := c.Get("user"); ok {
-		if u, ok := v.(*storage.User); ok {
-			ownerID = u.AccessKeyID
-		}
-	}
+	ownerID := bucketOwnerID(c)
 	xmlResult := struct {
 		XMLName xml.Name `xml:"ListAllMyBucketsResult"`
 		XMLNS   string   `xml:"xmlns,attr"`
@@ -225,6 +232,7 @@ func DeleteBucketHandler(c *gin.Context) {
 		return
 	}
 
+	defer storage.LockBucketTree(bucketName)()
 	if _, err := os.Stat(bucketPath); os.IsNotExist(err) {
 		respondError(c, http.StatusNotFound, "NoSuchBucket", "Bucket not found")
 		return
@@ -338,50 +346,47 @@ func ListObjectsHandler(c *gin.Context) {
 	}
 
 	q := c.Request.URL.Query()
-	prefix := q.Get("prefix")
-	delimiter := q.Get("delimiter")
-	maxKeys := parseMaxKeys(q.Get("max-keys"))
-
-	// list-type=2 selects the strict ListObjectsV2 contract (KeyCount,
-	// ContinuationToken/StartAfter, no Marker). Anything else is v1, which
-	// pages by Marker. The two differ only in cursor source and response
-	// shape; the walk/filter/sort below is shared.
-	listTypeV2 := q.Get("list-type") == "2"
-	contToken := q.Get("continuation-token")
-	startAfterParam := q.Get("start-after")
-	var startAfter string
+	page := listPage{bucket: bucketName, prefix: q.Get("prefix"), delimiter: q.Get("delimiter"), maxKeys: parseMaxKeys(q.Get("max-keys"))}
+	startAfter := listCursor(q)
+	entries, err := page.collectEntries(bucketPath, startAfter)
+	if err != nil {
+		respondError(c, http.StatusInternalServerError, "InternalError", "Error reading bucket")
+		return
+	}
+	if err := page.resolveEntries(entries); err != nil {
+		respondError(c, http.StatusInternalServerError, "InternalError", "Error reading object metadata")
+		return
+	}
 	switch {
-	case contToken != "":
-		// Opaque, server-issued cursor. Decoding never builds a filesystem
-		// path — it is compared lexically only — so a forged token cannot
-		// traverse out of the bucket.
-		startAfter = decodeContinuation(contToken)
-	case listTypeV2:
-		startAfter = startAfterParam
+	case wantsJSON(c):
+		respondListJSON(c, page)
+	case q.Get("list-type") == "2":
+		respondListV2(c, page, q.Get("continuation-token"), q.Get("start-after"))
 	default:
-		startAfter = q.Get("marker")
+		respondListV1(c, page, startAfter)
 	}
+}
 
-	// Walk the bucket recursively. WalkDir visits in lexical order per
-	// directory but interleaves nested entries with siblings, so we cannot
-	// rely on traversal order for the final response — collect first, sort
-	// after filtering. The cost is one pass plus a sort; acceptable at the
-	// listMaxKeys=1000 ceiling we paginate to.
-	type rawEntry struct {
-		key  string
-		path string
-		mod  time.Time
-		size int64
+// A cursor is only compared lexically and never used to construct a path.
+func listCursor(q url.Values) string {
+	if token := q.Get("continuation-token"); token != "" {
+		return decodeContinuation(token)
 	}
-	var all []rawEntry
-	walkErr := filepath.WalkDir(bucketPath, func(path string, d fs.DirEntry, err error) error {
+	if q.Get("list-type") == "2" {
+		return q.Get("start-after")
+	}
+	return q.Get("marker")
+}
+
+// Common prefixes have an empty path. Repeated keys under the same prefix
+// therefore occupy just one slot in the merged pagination order.
+func (p listPage) collectEntries(bucketPath, startAfter string) (map[string]string, error) {
+	entries := make(map[string]string)
+	err := filepath.WalkDir(bucketPath, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-		if d.IsDir() {
-			return nil
-		}
-		if isSidecar(d.Name()) {
+		if d.IsDir() || isSidecar(d.Name()) {
 			return nil
 		}
 		rel, err := filepath.Rel(bucketPath, path)
@@ -389,135 +394,55 @@ func ListObjectsHandler(c *gin.Context) {
 			return err
 		}
 		key := filepath.ToSlash(rel)
-		info, err := d.Info()
-		if err != nil {
+		rest, ok := strings.CutPrefix(key, p.prefix)
+		if !ok {
 			return nil
 		}
-		all = append(all, rawEntry{key: key, path: path, mod: info.ModTime(), size: info.Size()})
-		return nil
-	})
-	if walkErr != nil {
-		respondError(c, http.StatusInternalServerError, "InternalError", "Error reading bucket")
-		return
-	}
-
-	// Apply prefix filter, delimiter rollup, and continuation token before
-	// resolving ETag/ACL so we do not pay sidecar IO for entries we will not
-	// emit. A delimiter set to "/" collapses every nested object under a
-	// shared prefix into one CommonPrefix entry, exactly matching S3.
-	objects := make([]rawEntry, 0, len(all))
-	prefixSet := make(map[string]struct{})
-	for _, e := range all {
-		if prefix != "" && !strings.HasPrefix(e.key, prefix) {
-			continue
-		}
-		if delimiter != "" {
-			rest := e.key[len(prefix):]
-			if idx := strings.Index(rest, delimiter); idx >= 0 {
-				cp := prefix + rest[:idx+len(delimiter)]
-				prefixSet[cp] = struct{}{}
-				continue
+		if p.delimiter != "" {
+			if idx := strings.Index(rest, p.delimiter); idx >= 0 {
+				key = p.prefix + rest[:idx+len(p.delimiter)]
+				path = ""
 			}
 		}
-		objects = append(objects, e)
-	}
-
-	// Sort both arms lexicographically so pagination by "last key emitted"
-	// is well-defined across both objects and common prefixes.
-	sort.Slice(objects, func(i, j int) bool { return objects[i].key < objects[j].key })
-	commonPrefixes := make([]string, 0, len(prefixSet))
-	for p := range prefixSet {
-		commonPrefixes = append(commonPrefixes, p)
-	}
-	sort.Strings(commonPrefixes)
-
-	// Pagination cursor: drop anything <= startAfter from BOTH arms. We
-	// merge objects + commonPrefixes into a single sorted stream so a
-	// single token resumes the listing deterministically.
-	type emitItem struct {
-		isPrefix bool
-		key      string // object key or common prefix string
-		entry    rawEntry
-	}
-	merged := make([]emitItem, 0, len(objects)+len(commonPrefixes))
-	for _, e := range objects {
-		merged = append(merged, emitItem{key: e.key, entry: e})
-	}
-	for _, p := range commonPrefixes {
-		merged = append(merged, emitItem{isPrefix: true, key: p})
-	}
-	sort.Slice(merged, func(i, j int) bool { return merged[i].key < merged[j].key })
-	if startAfter != "" {
-		// Linear seek is fine — len(merged) <= a few thousand in practice
-		// and a binary search would obscure the invariant that pagination
-		// drops everything LEX-≤ token.
-		cut := 0
-		for cut < len(merged) && merged[cut].key <= startAfter {
-			cut++
+		if key > startAfter {
+			entries[key] = path
 		}
-		merged = merged[cut:]
-	}
+		return nil
+	})
+	return entries, err
+}
 
-	truncated := false
-	var lastKey string
-	if len(merged) > maxKeys {
-		truncated = true
-		lastKey = merged[maxKeys-1].key
-		merged = merged[:maxKeys]
+// Apply the shared page limit before opening any sidecars.
+func (p *listPage) resolveEntries(entries map[string]string) error {
+	keys := make([]string, 0, len(entries))
+	for k := range entries {
+		keys = append(keys, k)
 	}
-
-	// Resolve ETag + ACL for the surviving objects only. ACL inheritance
-	// reads the bucket sidecar once per object; for buckets without a
-	// per-bucket ACL the call short-circuits to the in-memory default.
-	emittedObjects := make([]listObjectInfo, 0, maxKeys)
-	emittedPrefixes := make([]listCommonPrefix, 0)
-	for _, it := range merged {
-		if it.isPrefix {
-			emittedPrefixes = append(emittedPrefixes, listCommonPrefix{Prefix: it.key})
+	sort.Strings(keys)
+	if len(keys) > p.maxKeys {
+		p.truncated = true
+		p.lastKey = keys[p.maxKeys-1]
+		keys = keys[:p.maxKeys]
+	}
+	p.objects = make([]listObjectInfo, 0, len(keys))
+	p.commonPrefixes = make([]listCommonPrefix, 0)
+	for _, key := range keys {
+		path := entries[key]
+		if path == "" {
+			p.commonPrefixes = append(p.commonPrefixes, listCommonPrefix{Prefix: key})
 			continue
 		}
-		etag, err := loadOrBackfillETag(it.entry.path)
-		if err != nil {
-			respondError(c, http.StatusInternalServerError, "InternalError",
-				fmt.Sprintf("Error resolving ETag for %s: %v", it.key, err))
-			return
+		item, err := listSnapshot(p.bucket, key, path)
+		if os.IsNotExist(err) {
+			continue
 		}
-		acl, aclSrc, err := storage.ResolveObjectACL(bucketName, it.entry.path)
 		if err != nil {
-			respondError(c, http.StatusInternalServerError, "InternalError",
-				fmt.Sprintf("Error resolving ACL for %s: %v", it.key, err))
-			return
+			return err
 		}
-		emittedObjects = append(emittedObjects, listObjectInfo{
-			Key:          it.key,
-			LastModified: it.entry.mod.Format(time.RFC3339),
-			ETag:         etag,
-			Size:         it.entry.size,
-			StorageClass: "STANDARD",
-			ACL:          acl,
-			ACLSource:    aclSrc,
-		})
+		p.objects = append(p.objects, item)
 	}
-
-	page := listPage{
-		bucket:         bucketName,
-		prefix:         prefix,
-		delimiter:      delimiter,
-		maxKeys:        maxKeys,
-		keyCount:       len(emittedObjects) + len(emittedPrefixes),
-		truncated:      truncated,
-		lastKey:        lastKey,
-		objects:        emittedObjects,
-		commonPrefixes: emittedPrefixes,
-	}
-	switch {
-	case wantsJSON(c):
-		respondListJSON(c, page)
-	case listTypeV2:
-		respondListV2(c, page, contToken, startAfterParam)
-	default:
-		respondListV1(c, page, startAfter)
-	}
+	p.keyCount = len(p.objects) + len(p.commonPrefixes)
+	return nil
 }
 
 // listPage is the version-agnostic result of a ListObjects walk. The v1/v2
@@ -691,4 +616,24 @@ func HeadBucketHandler(c *gin.Context) {
 		return
 	}
 	c.Status(http.StatusOK)
+}
+
+func listSnapshot(bucket, key, path string) (listObjectInfo, error) {
+	defer lockObjectPath(path)()
+	if storage.RecoveryRequired() {
+		return listObjectInfo{}, fmt.Errorf("recovery required")
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return listObjectInfo{}, err
+	}
+	etag, err := loadOrBackfillETag(path)
+	if err != nil {
+		return listObjectInfo{}, err
+	}
+	acl, source, err := storage.ResolveObjectACL(bucket, path)
+	if err != nil {
+		return listObjectInfo{}, err
+	}
+	return listObjectInfo{Key: key, LastModified: info.ModTime().Format(time.RFC3339), ETag: etag, Size: info.Size(), StorageClass: "STANDARD", ACL: acl, ACLSource: source}, nil
 }

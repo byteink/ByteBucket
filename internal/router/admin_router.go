@@ -88,6 +88,7 @@ func NewAdminRouter(rlCtrl *middleware.RateLimitController) *gin.Engine {
 	// client-side routes (/login, /users, /buckets, ...) cannot shadow a
 	// server route on a browser refresh.
 	api := r.Group("/api")
+	api.Use(middleware.UploadAdmission(true))
 	api.Use(auth.AdminAuthMiddleware)
 	// Validate any bucket/object identifier before handlers run. The check
 	// is idempotent with the per-route validator inside RegisterStorageRoutes;

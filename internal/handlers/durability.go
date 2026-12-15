@@ -2,7 +2,6 @@ package handlers
 
 import (
 	"net/http"
-	"sync/atomic"
 
 	"ByteBucket/internal/storage"
 
@@ -14,19 +13,11 @@ import (
 // the SYNC_WRITES environment baseline (default on) wins.
 const syncWritesConfigKey = "syncwrites"
 
-// syncWrites is the live durability setting. When true, object writes are
-// fsync'd (data file + parent directory) before the PUT/Copy response returns,
-// so an acknowledged write survives power loss. Default true; an operator may
-// trade durability for throughput via SYNC_WRITES or the admin settings UI.
-var syncWrites atomic.Bool
-
-func init() { syncWrites.Store(true) }
-
 // SetSyncWrites seeds the startup default from the SYNC_WRITES env var.
-func SetSyncWrites(on bool) { syncWrites.Store(on) }
+func SetSyncWrites(on bool) { storage.SetSyncWrites(on) }
 
 // syncWritesEnabled reports the live setting; read on every object write.
-func syncWritesEnabled() bool { return syncWrites.Load() }
+func syncWritesEnabled() bool { return storage.SyncWritesEnabled() }
 
 // InitSyncWritesFromStore applies a persisted runtime override (if any) over
 // the env default at startup so a UI toggle survives a restart. Returns the
@@ -37,7 +28,7 @@ func InitSyncWritesFromStore() (bool, error) {
 		return false, err
 	}
 	if raw != nil {
-		syncWrites.Store(string(raw) == "true")
+		storage.SetSyncWrites(string(raw) == "true")
 	}
 	return syncWritesEnabled(), nil
 }
@@ -68,7 +59,7 @@ func PutSyncWritesHandler(c *gin.Context) {
 		respondError(c, http.StatusInternalServerError, "InternalError", "Failed to persist durability setting")
 		return
 	}
-	syncWrites.Store(d.Enabled)
+	storage.SetSyncWrites(d.Enabled)
 	recordAudit(c, "config.sync", val, "")
 	c.JSON(http.StatusOK, syncWritesDTO{Enabled: d.Enabled})
 }
