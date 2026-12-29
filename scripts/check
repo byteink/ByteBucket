@@ -1,0 +1,32 @@
+#!/bin/bash
+set -euo pipefail
+root=$(git rev-parse --show-toplevel)
+cd "$root"
+marker=$(git rev-parse --git-path bytebucket-checked)
+rm -f "$marker"
+
+clean_head() {
+  local changes
+  changes=$(git status --porcelain --untracked-files=normal) || return 1
+  if [[ -n "$changes" ]]; then
+    echo "Commit your changes before running make check." >&2
+    return 1
+  fi
+  git rev-parse --verify HEAD
+}
+
+start=$(clean_head)
+branch=$(git symbolic-ref -q HEAD)
+# An outer make invocation must not turn verification into a dry run.
+unset MAKEFLAGS MFLAGS MAKEFILES MAKEOVERRIDES GNUMAKEFLAGS
+make check-stages
+end=$(clean_head)
+current=$(git symbolic-ref -q HEAD)
+if [[ "$start" != "$end" || "$branch" != "$current" ]]; then
+  echo "Checkout changed during verification. Run make check again." >&2
+  exit 1
+fi
+if [[ "$branch" == refs/heads/main ]]; then
+  printf '%s\n' "$start" >"$marker"
+fi
+echo "Checks passed on $start"

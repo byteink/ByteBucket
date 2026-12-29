@@ -1,0 +1,58 @@
+#!/bin/bash
+set -euo pipefail
+root=$(git rev-parse --show-toplevel)
+unset $(git rev-parse --local-env-vars)
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+cd "$tmp"
+git init -q -b main --template=
+git config user.name Fixture
+git config user.email fixture@example.invalid
+git config commit.gpgsign false
+git config core.hooksPath "$tmp/.git/hooks"
+mkdir scripts
+cp "$root/scripts/check" "$root/scripts/pre-push" scripts/
+printf 'check-stages:\n\t@$(STEP)\nSTEP ?= true\n' >Makefile
+git add Makefile scripts
+git commit -qm initial
+marker=$(git rev-parse --git-path bytebucket-checked)
+first=$(git rev-parse HEAD)
+
+refuse() {
+  if "$@" >/dev/null 2>&1; then
+    echo "Expected failure from $*" >&2
+    exit 1
+  fi
+}
+
+push_main() {
+  scripts/pre-push <<<"HEAD ${1:-$(git rev-parse HEAD)} refs/heads/main $first"
+}
+
+refuse push_main
+scripts/pre-push <<<"HEAD $first refs/heads/topic $first"
+scripts/check
+push_main
+touch untracked
+refuse push_main
+refuse scripts/check
+rm untracked
+refuse push_main
+scripts/check
+refuse env STEP=false scripts/check
+refuse push_main
+refuse env STEP='touch changed' scripts/check
+rm changed
+test ! -e "$marker"
+refuse env STEP='git commit --allow-empty -qm changed' scripts/check
+test ! -e "$marker"
+scripts/check
+refuse push_main "$first"
+push_main
+git commit --allow-empty -qm after
+refuse push_main
+git switch -qc topic
+scripts/check
+test ! -e "$marker"
+refuse push_main
+echo "Local gate tests passed"

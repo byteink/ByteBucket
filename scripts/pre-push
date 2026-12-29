@@ -1,0 +1,24 @@
+#!/bin/bash
+set -euo pipefail
+
+require_checked_main() {
+  local head branch marker checked changes
+  head=$(git rev-parse --verify HEAD)
+  branch=$(git symbolic-ref -q HEAD)
+  marker=$(git rev-parse --git-path bytebucket-checked)
+  changes=$(git status --porcelain --untracked-files=normal)
+  checked=
+  if [[ -f "$marker" ]]; then checked=$(cat "$marker"); fi
+  if [[ "$branch" != refs/heads/main || "$1" != "$head" || "$checked" != "$head" || -n "$changes" ]]; then
+    echo "Push refused. Run make check on clean main and push that exact commit." >&2
+    exit 1
+  fi
+}
+
+for ((i=0; i<1024; i++)); do
+  if ! read -r local_ref local_oid remote_ref remote_oid; then exit 0; fi
+  [[ -n "$local_ref" && -n "$remote_oid" ]] || exit 1
+  if [[ "$remote_ref" == refs/heads/main ]]; then require_checked_main "$local_oid"; fi
+done
+echo "Too many refs in a single push." >&2
+exit 1

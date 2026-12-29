@@ -34,6 +34,20 @@ make ui                    # installs web deps, builds the React bundle, copies 
 go mod download
 ```
 
+## Local push checks
+
+Run `make check` on clean local `main` before pushing. It runs Go vet, the full Go suite, required permission and containment tests, web tests, browser E2E and the known image advisory policy. Required permission and containment tests must explicitly pass. Missing or skipped checks block the push. The local pre-push hook checks the exact clean HEAD.
+
+On this Mac, the repository Git hooks path points to its `.git/hooks` directory and `pre-push` links to `scripts/pre-push`. For a future clone using the default Git hooks path, first check that the `pre-push` hook slot is unused. From the main checkout, link the committed script without overwriting an existing hook or changing global hooks.
+
+```bash
+ln -s "$PWD/scripts/pre-push" "$(git rev-parse --git-path hooks)/pre-push"
+```
+
+If a hook already exists or a custom hooks path is configured, preserve it and integrate the checks with that setup instead of replacing it.
+
+The local pre-push check is separate from the existing automatic GitHub Actions workflow. After pushing, wait for that workflow and verify its result.
+
 ## Running locally
 
 ```bash

@@ -9,7 +9,6 @@ make ui                                    # install web deps + build React bund
 make build                                 # produce ./build/ByteBucket (after make ui)
 make test                                  # CGO_ENABLED=0 go test -count=1 ./...
 make vet                                   # go vet ./...
-make pentest                               # black-box DAST: docker-compose with bytebucket + attacker container
 make image-scan                            # build prod image + Trivy scan (vuln/misconfig/secret, HIGH+CRITICAL gate)
 
 go run ./cmd/ByteBucket                    # local server (needs ENCRYPTION_KEY, ACCESS_KEY_ID, SECRET_ACCESS_KEY env vars)
@@ -81,7 +80,7 @@ Two canned values only: `private` and `public-read`. Resolution precedence: obje
 - Errors flow through `respondError`; do not write error bodies directly.
 - Test fixtures use BoltDB-style isolation: `t.TempDir()` plus `storage.ObjectsRoot = dir` + `t.Cleanup(...)`. There are two roots (`storage.ObjectsRoot` and the handler-package `objectsRoot`); when seeding bucket data in a handler test, set both.
 - `go vet ./...` and `go test -count=1 ./...` must be green before every commit.
-- **Every feature that adds or changes an attacker-reachable surface must add at least one probe to `scripts/pentest/probes.sh` before merge.** That includes new HTTP routes, new subresources (`?something`), new auth or ACL paths, and any change that touches name validation or sidecar handling. The probe asserts both the negative case (hostile input → 4xx) and a positive regression case (good input still works). `make pentest` must be green; the release preflight gates on it. See `scripts/pentest/README.md` for the patterns to imitate.
+- Before pushing, run `make check` on clean local `main`. Required permission and containment tests must explicitly pass and cannot be missing or skipped. The check also runs Go vet, the full Go suite, web tests, browser E2E and the known image advisory policy. The local pre-push hook checks the exact clean HEAD. See [DEVELOPMENT.md](DEVELOPMENT.md) for hook setup.
 
 ## Testing policy (mandatory, non-negotiable)
 
@@ -114,7 +113,6 @@ No code is written before a failing test exists for it. No exceptions.
 
 - `go vet ./...` green.
 - `CGO_ENABLED=0 go test -count=1 ./...` green (unit + E2E; E2E needs Docker).
-- `make pentest` green when an attacker-reachable surface changed.
 - Coverage must not regress. Check with
   `CGO_ENABLED=0 go test -count=1 -coverprofile=/tmp/cov.out ./internal/... ./cmd/...`
   then `go tool cover -func=/tmp/cov.out`. New code starts at full coverage; do not

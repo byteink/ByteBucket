@@ -1,0 +1,5 @@
+services:
+  bytebucket:
+    ports: !override
+      - target: 9001
+        host_ip: 127.0.0.1

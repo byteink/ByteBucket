@@ -1,6 +1,6 @@
 ---
 name: release
-description: Cut a ByteBucket release — preflight (clean tree, on main, up-to-date, tests/vet/pentest/image-scan green), tag vX.Y.Z, and push so the release workflow builds and publishes the Docker image to ghcr.io/byteink/bytebucket. Use when the user wants to cut/ship a release, bump the version, or tag a new version. Argument is a bump type (patch|minor|major) or an explicit version (e.g. 1.2.0); defaults to patch.
+description: Cut a ByteBucket release — preflight (clean tree, on main, up-to-date, local check and image-scan green), tag vX.Y.Z, and push so the release workflow builds and publishes the Docker image to ghcr.io/byteink/bytebucket. Use when the user wants to cut/ship a release, bump the version, or tag a new version. Argument is a bump type (patch|minor|major) or an explicit version (e.g. 1.2.0); defaults to patch.
 ---
 
 Cut a new release for ByteBucket. The argument is either a semver bump type (`patch`, `minor`, `major`) or an explicit version (e.g. `1.2.0`). If empty, default to `patch`.
@@ -42,7 +42,7 @@ Stop and report on the first failure:
   ```
 - Tests must pass: `go test -count=1 ./...` (runs the full suite including the testcontainers E2E — it takes ~30-60s on a warm cache).
 - `go vet ./...` must be clean.
-- `make pentest` must be clean. This brings up an isolated bytebucket container plus an attacker container that runs the black-box probe suite at `scripts/pentest/probes.sh`. Any regression in path-traversal, sidecar-clobber, anonymous-write-boundary, or presigned-URL integrity fails the release. Needs Docker; first run is slow because it builds the image. Set `SKIP_PENTEST=1` only if Docker is genuinely unavailable on the release host — never to mask a failure.
+- Run `make check` on clean local `main` before pushing. Required permission and containment tests must explicitly pass and cannot be missing or skipped. The check also covers the full Go suite, web tests, browser E2E and the known image advisory policy. The pre-push hook checks the exact clean HEAD. See `DEVELOPMENT.md` for hook setup.
 - `make image-scan` must be clean. Builds the production image and runs Trivy (vuln + misconfig + secret scanners) at HIGH/CRITICAL severity. The scratch image carries no OS packages, so this targets the Go binary's transitive dependencies and the Dockerfile's hardening posture (non-root user, no exposed secrets). Needs Docker. The first run downloads the Trivy DB (~95 MiB); cached at `~/.cache/trivy` for subsequent runs.
 
 If anything fails, surface it clearly and stop. Do not try to "fix" a dirty tree or a stale branch by stashing / rebasing silently.
