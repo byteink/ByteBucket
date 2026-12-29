@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+import base64
 import json
 import os
 import secrets
@@ -7,12 +8,15 @@ import subprocess
 import tarfile
 import tempfile
 import time
+import zlib
 from contextlib import contextmanager
 from http.client import HTTPConnection
 
 ACCESS = secrets.token_hex(10)
 SECRET = secrets.token_hex(20)
 OBJECT = secrets.token_bytes(512)
+PRIVATE = secrets.token_bytes(256)
+OBJECTS = (("/object", OBJECT, "public-read"), ("/private", PRIVATE, "private"))
 PART = secrets.token_bytes(1024)
 BUCKET = "/api/s3/drill"
 
@@ -72,25 +76,43 @@ def request(port, method, path="", body=b"", headers=None, expected=200):
         conn.close()
 
 
+def verify_object(port, path, content, acl, etag):
+    data, headers = request(port, "GET", path)
+    checksum = base64.b64encode(zlib.crc32(content).to_bytes(4, "big")).decode("ascii")
+    if not etag or data != content or headers.get("ETag") != etag:
+        raise RuntimeError(f"{path} bytes or ETag mismatch")
+    if headers.get("x-amz-checksum-crc32") != checksum:
+        raise RuntimeError(f"{path} CRC32 mismatch")
+    if headers.get("x-amz-meta-origin") != "drill":
+        raise RuntimeError(f"{path} metadata mismatch")
+    # Effective permissions alone cannot distinguish a lost override from the default.
+    policy, _ = request(port, "GET", path + "?acl")
+    if headers.get("acl") != acl or json.loads(policy)["canned"] != acl:
+        raise RuntimeError(f"{path} ACL mismatch")
+
+
 def seed(port):
     request(port, "PUT")
-    _, obj = request(port, "PUT", "/object", OBJECT,
-                     {"x-amz-acl": "public-read", "x-amz-meta-origin": "drill"})
+    etags = {}
+    for path, content, acl in OBJECTS:
+        _, headers = request(port, "PUT", path, content,
+                             {"x-amz-acl": acl, "x-amz-meta-origin": "drill"})
+        etags[path] = headers["ETag"]
+        verify_object(port, path, content, acl, etags[path])
     data, _ = request(port, "POST", "/pending?uploads")
-    path = "/pending?uploadId=" + json.loads(data)["uploadId"]
+    upload_id = json.loads(data)["uploadId"]
+    if not upload_id:
+        raise RuntimeError("Missing multipart upload ID")
+    path = "/pending?uploadId=" + upload_id
     _, part = request(port, "PUT", path + "&partNumber=1", PART)
-    return obj["ETag"], path, part["ETag"]
+    if not part.get("ETag"):
+        raise RuntimeError("Missing multipart part ETag")
+    return etags, path, part["ETag"]
 
 
-def verify(port, etag, path, part_etag):
-    data, headers = request(port, "GET", "/object")
-    if data != OBJECT or headers["ETag"] != etag or not etag:
-        raise RuntimeError("Restored object mismatch")
-    if headers["x-amz-meta-origin"] != "drill":
-        raise RuntimeError("Restored metadata mismatch")
-    acl, _ = request(port, "GET", "/object?acl")
-    if json.loads(acl)["canned"] != "public-read":
-        raise RuntimeError("Restored ACL mismatch")
+def verify(port, etags, path, part_etag):
+    for name, content, acl in OBJECTS:
+        verify_object(port, name, content, acl, etags[name])
     body = json.dumps({"parts": [{"partNumber": 1, "etag": part_etag}]})
     request(port, "POST", path, body, {"Content-Type": "application/json"})
     if request(port, "GET", "/pending")[0] != PART:
@@ -99,7 +121,9 @@ def verify(port, etag, path, part_etag):
 
 def verify_backup(backup):
     backup.seek(0)
-    required = {"data/users.db", "data/logs.db", "objects/drill/object", "objects/drill/object.meta"}
+    required = {"data/users.db", "data/logs.db"}
+    for path, _, _ in OBJECTS:
+        required.update({"objects/drill" + path, "objects/drill" + path + ".meta"})
     with tarfile.open(fileobj=backup, mode="r:") as archive:
         for file in archive:
             if file.isfile():
@@ -110,10 +134,10 @@ def verify_backup(backup):
         raise RuntimeError(f"Incomplete backup, missing {sorted(required)}")
 
 
-def drill(image):
+def drill(image, from_image=None):
     key = secrets.token_hex(16)
     with tempfile.TemporaryFile(buffering=0) as backup:
-        with instance(image, key) as (cid, port):
+        with instance(image if from_image is None else from_image, key) as (cid, port):
             fixture = seed(port)
             docker("stop", cid)
             if docker("inspect", "-f", "{{.State.ExitCode}}", cid).strip() != b"0":
@@ -124,12 +148,23 @@ def drill(image):
             error, _ = request(port, "GET", "/object", expected=500)
             if json.loads(error)["error"] != "Error decrypting secret":
                 raise RuntimeError("Wrong key did not cause a decryption failure")
-        with instance(image, key, backup) as (_, port):
+        with instance(image, key, backup) as (cid, port):
+            docker("exec", cid, "/ByteBucket", "healthcheck")
             verify(port, *fixture)
-    print("PASS: offline restore, wrong key rejection, credentials, bytes, ETag, metadata, ACL, multipart")
+    print("PASS: offline restore, health check, wrong key rejection, credentials, bytes, ETag, CRC32, "
+          "metadata, private and public-read ACLs, multipart")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser()
+    parser.add_argument("image")
+    parser.add_argument("--from-image", help="local source image for an offline upgrade drill")
+    args = parser.parse_args(argv)
+    for image in (args.image, args.from_image):
+        if image is not None and (not image.strip() or image.startswith("-")):
+            parser.error("expected a local Docker image reference")
+    drill(args.image, args.from_image)
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
-    parser.add_argument("image")
-    drill(parser.parse_args().image)
+    main()

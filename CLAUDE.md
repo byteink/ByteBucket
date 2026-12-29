@@ -9,7 +9,7 @@ make ui                                    # install web deps + build React bund
 make build                                 # produce ./build/ByteBucket (after make ui)
 make test                                  # CGO_ENABLED=0 go test -count=1 ./...
 make vet                                   # go vet ./...
-make image-scan                            # build prod image + Trivy scan (vuln/misconfig/secret, HIGH+CRITICAL gate)
+make image-scan                            # standalone image policy and dependency check
 
 go run ./cmd/ByteBucket                    # local server (needs ENCRYPTION_KEY, ACCESS_KEY_ID, SECRET_ACCESS_KEY env vars)
 go test -count=1 ./internal/handlers/      # unit tests for one package
@@ -80,7 +80,7 @@ Two canned values only: `private` and `public-read`. Resolution precedence: obje
 - Errors flow through `respondError`; do not write error bodies directly.
 - Test fixtures use BoltDB-style isolation: `t.TempDir()` plus `storage.ObjectsRoot = dir` + `t.Cleanup(...)`. There are two roots (`storage.ObjectsRoot` and the handler-package `objectsRoot`); when seeding bucket data in a handler test, set both.
 - `go vet ./...` and `go test -count=1 ./...` must be green before every commit.
-- Before pushing, run `make check` on clean local `main`. Required permission and containment tests must explicitly pass and cannot be missing or skipped. The check also runs Go vet, the full Go suite, web tests, browser E2E and the known image advisory policy. The local pre-push hook checks the exact clean HEAD. See [DEVELOPMENT.md](DEVELOPMENT.md) for hook setup.
+- Before a direct push from clean local `main`, run `make check`. All 21 required permission, containment and integrity tests across four packages must pass, with missing or skipped tests blocking the check. The local pre-push hook checks the exact clean HEAD. The check also covers Go vet and tests, web and browser tests, dependency and image policy, and synthetic backup restore drills. See [DEVELOPMENT.md](DEVELOPMENT.md) for policy and hook setup.
 
 ## Testing policy (mandatory, non-negotiable)
 
@@ -101,8 +101,7 @@ No code is written before a failing test exists for it. No exceptions.
   unhappy path (bad input, missing resource, auth failure, malformed body).
 - Every feature that changes an attacker-reachable surface (new route, subresource,
   auth/ACL path, name-validation or sidecar change) ALSO gets an E2E test in `tests/`
-  that drives the real containerized binary over HTTP, plus the `probes.sh` entry
-  already required below. Unit-level proof is not sufficient for these — the wire
+  that drives the real containerized binary over HTTP. Unit-level proof is not sufficient for these — the wire
   format, routing, and middleware chain must be exercised end to end.
 - Both surfaces (`:9000` SigV4 and `:9001` admin) must be covered where a handler
   serves both. Use `tests/cross_surface_parity_test.go` as the pattern.

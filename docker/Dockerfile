@@ -82,4 +82,5 @@ STOPSIGNAL SIGTERM
 
 EXPOSE 9000 9001
 VOLUME ["/data"]
+HEALTHCHECK --interval=30s --timeout=8s --start-period=10s --retries=3 CMD ["/ByteBucket", "healthcheck"]
 ENTRYPOINT ["/ByteBucket"]

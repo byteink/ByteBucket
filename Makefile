@@ -1,4 +1,4 @@
-.PHONY: ui dev build check check-stages test test-web vet pentest e2e-web image-scan clean
+.PHONY: ui dev build check check-stages test test-web vet pentest e2e-web image-scan verify-update clean
 
 WEB_DIR := web
 E2E_DIR := e2e
@@ -22,11 +22,12 @@ check:
 
 check-stages:
 	scripts/test-check
+	python3 -B -m unittest scripts.test_verify_update scripts.test_restore_drill
+	$(MAKE) verify-update
 	$(MAKE) vet
 	$(MAKE) test
 	$(MAKE) test-web
 	$(MAKE) e2e-web
-	$(MAKE) image-scan
 
 test-web:
 	cd $(WEB_DIR) && npm ci --no-audit --no-fund && npm test
@@ -66,35 +67,9 @@ e2e-web:
 	curl -fsS --retry 60 --retry-delay 1 --retry-connrefused --max-time 3 "$$BB_ADMIN_URL/health" >/dev/null; \
 	( cd $(E2E_DIR) && npm test )
 
-# image-scan builds the production image, then runs trivy against it inside
-# a throwaway container so no local trivy install is required. We gate on
-# HIGH and CRITICAL findings only — Go std lib advisories often land as
-# MEDIUM and would force a release-block on every weekly DB refresh.
-#
-# The trivy image is pinned rather than :latest so the gate is reproducible:
-# a floating tag silently keeps whatever version the host already cached.
-#
-# Two different flags cover two different things, and conflating them is how
-# the Dockerfile checks went unrun. --scanners misconfig reads IaC files in
-# the image filesystem; --image-config-scanners misconfig reads the image
-# config (the Dockerfile). Only the latter catches DS-0002, "image user
-# should not be root" (HIGH) — that is the regression this target exists to
-# block. The remaining image-config rules, DS-0026 (no HEALTHCHECK) among
-# them, are below HIGH and so stay informational.
-IMAGE_TAG ?= bytebucket-scan:local
-TRIVY_VERSION ?= 0.76.2
-image-scan:
-	docker build -f docker/Dockerfile -t $(IMAGE_TAG) .
-	docker run --rm \
-		-v /var/run/docker.sock:/var/run/docker.sock \
-		-v $(HOME)/.cache/trivy:/root/.cache/trivy \
-		aquasec/trivy:$(TRIVY_VERSION) image \
-		--severity HIGH,CRITICAL \
-		--exit-code 1 \
-		--ignore-unfixed \
-		--scanners vuln,misconfig,secret \
-		--image-config-scanners misconfig \
-		$(IMAGE_TAG)
+image-scan verify-update:
+	go mod verify
+	python3 -B -m scripts.verify_update $(if $(filter verify-update,$@),--restore)
 
 clean:
 	rm -rf $(DIST_SRC) $(DIST_DST) $(WEB_DIR)/node_modules ./build

@@ -4,8 +4,9 @@ Contributor / hacker notes. Users of the published image don't need any of this 
 
 ## Prerequisites
 
-- Go 1.24 or later
-- Node 20 or later (for the React admin UI)
+- Go 1.27.5 or later, as required by `go.mod`
+- Node 24 for the React admin UI, matching the Dockerfile
+- Python 3.11 or later for the local gate
 - Docker and Docker Compose (for E2E tests and packaging)
 - GNU `make` (the provided Makefile is portable but uses `find ... -delete`)
 
@@ -36,7 +37,11 @@ go mod download
 
 ## Local push checks
 
-Run `make check` on clean local `main` before pushing. It runs Go vet, the full Go suite, required permission and containment tests, web tests, browser E2E and the known image advisory policy. Required permission and containment tests must explicitly pass. Missing or skipped checks block the push. The local pre-push hook checks the exact clean HEAD.
+Run `make check` on clean local `main` before a direct push. It runs Go vet, the full Go suite, web tests and browser E2E. All 21 required permission, containment and integrity tests across four packages must explicitly pass. Missing or skipped tests block the check. The local pre-push hook checks the exact clean HEAD.
+
+The check verifies Go module integrity and published advisories at all severities, including unfixed advisories, across Go, both npm lockfiles including development dependencies, and the production binary. It also checks secrets in image configuration and filesystem, all image configuration findings including LOW severity, the exact nonroot UID and GID `65532:65532`, the entrypoint and the built-in healthcheck wired into the Dockerfile. Pinned Trivy 0.77.0 runs offline after its database refresh and has no Docker socket access. `make image-scan` runs the standalone image policy and dependency check.
+
+The restore drills use synthetic backups with the candidate image and the digest-pinned GHCR v0.13.4 image. Docker must have access to that image in its local cache. For first use, the digest in `scripts/verify_update.py` as `RELEASE` can be pulled manually.
 
 On this Mac, the repository Git hooks path points to its `.git/hooks` directory and `pre-push` links to `scripts/pre-push`. For a future clone using the default Git hooks path, first check that the `pre-push` hook slot is unused. From the main checkout, link the committed script without overwriting an existing hook or changing global hooks.
 
@@ -46,7 +51,7 @@ ln -s "$PWD/scripts/pre-push" "$(git rev-parse --git-path hooks)/pre-push"
 
 If a hook already exists or a custom hooks path is configured, preserve it and integrate the checks with that setup instead of replacing it.
 
-The local pre-push check is separate from the existing automatic GitHub Actions workflow. After pushing, wait for that workflow and verify its result.
+The local pre-push check is separate from automatic GitHub Actions Go, web and browser CI. After pushing, wait for CI and verify its result.
 
 ## Running locally
 

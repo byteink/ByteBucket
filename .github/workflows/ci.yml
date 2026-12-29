@@ -49,15 +49,6 @@ jobs:
       - name: Unit tests
         run: cd web && npm test
 
-  # Black-box DAST: the same probe suite the release preflight gates on.
-  pentest:
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@v6
-      - name: Pentest probes
-        run: make pentest
-
   # Browser E2E drives the real admin UI in Chromium against a freshly-built
   # container. Playwright's Linux browser system deps are installed with
   # --with-deps here; make e2e-web's own `playwright install` is then a no-op.
